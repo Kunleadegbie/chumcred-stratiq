@@ -1107,6 +1107,7 @@ def activate_user(user_identifier):
         conn.close()
 
 
+
 def upsert_admin_user(email: str, name: str, password_hash: str):
     conn = get_conn()
 
@@ -1127,16 +1128,21 @@ def upsert_admin_user(email: str, name: str, password_hash: str):
         row = cur.fetchone()
 
         if row:
+            # Preserve the existing administrator's password.
+            # Only update profile and access status.
             cur.execute("""
                 UPDATE users
                 SET full_name=?,
-                    password_hash=?,
                     role='Admin',
                     is_active=1
                 WHERE id=?
-            """, (full_name, password_hash, row["id"]))
+            """, (full_name, row["id"]))
 
         else:
+            # Only create a new administrator with the supplied hash.
+            if not password_hash:
+                raise ValueError("Admin password hash is required")
+
             cur.execute("""
                 INSERT INTO users
                     (email, full_name, password_hash, role, is_active)

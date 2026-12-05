@@ -11,12 +11,18 @@ from datetime import datetime
 # DATABASE PATH + CONNECTION
 # ==================================================
 
-BASE_DIR = Path(__file__).resolve().parents[1]  # /app
+BASE_DIR = Path(__file__).resolve().parents[1]
+
 DEFAULT_DB_PATH = BASE_DIR / "data" / "app.db"
 
-DB_PATH = Path(os.environ.get("DB_PATH", str(DEFAULT_DB_PATH))).resolve()
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+configured_db_path = (
+    os.environ.get("STRATIQ_DB_PATH")
+    or os.environ.get("DB_PATH")
+    or str(DEFAULT_DB_PATH)
+)
 
+DB_PATH = Path(configured_db_path).expanduser().resolve()
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)

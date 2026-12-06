@@ -1,3 +1,4 @@
+
 # ==========================================================
 # core/pdf_engine.py — Branded Diagnostic PDF Report Export
 # ==========================================================
@@ -27,36 +28,60 @@ from reportlab.platypus import (
     KeepTogether,
 )
 
-# Your app modules
-from db.repository import get_review_by_id, get_scores, get_kpi_inputs
+# ==========================================================
+# APPLICATION MODULES
+# ==========================================================
+
+# IMPORTANT:
+# The PDF engine MUST use the same database connection
+# as the main StratIQ application.
+#
+# Do not create a separate SQLite connection here.
+# get_conn() automatically uses the canonical DB_PATH
+# configured in db/repository.py.
+
+from db.repository import (
+    get_review_by_id,
+    get_scores,
+    get_kpi_inputs,
+    get_conn,
+)
 
 try:
-    # Preferred registry (you already use this elsewhere)
+    # Preferred KPI registry
     from core.kpi_registry import load_kpis
 except Exception:
-    load_kpis = None  # fallback
+    load_kpis = None
 
-# ----------------------------------------------------------
-# Optional: Persist + load Financial Analyzer AI insights
-# (We keep this here to avoid breaking your db layer again.)
-# ----------------------------------------------------------
+
+# ==========================================================
+# FINANCIAL ANALYZER AI PERSISTENCE
+# ==========================================================
 
 def _get_db_conn() -> sqlite3.Connection:
     """
-    Use the SAME DB file your repository uses.
-    Your db.repository uses get_conn(), but we avoid importing it
-    to prevent circular imports. We assume SQLite file path env/db.
+    Always use the canonical StratIQ database connection.
+
+    This ensures that:
+    - The main application
+    - Financial Analyzer
+    - PDF report generation
+
+    all use exactly the same SQLite database.
+
+    Railway production uses the persistent-volume database
+    configured in db/repository.py.
     """
-    # If your repository sets a DB path env var, honor it.
-    db_path = os.getenv("DB_PATH") or os.getenv("SQLITE_DB_PATH") or "data/app.db"
-    # If running in /app on Railway, relative paths resolve from /app
-    conn = sqlite3.connect(db_path, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return get_conn()
 
 
 def _ensure_financial_ai_table(conn: sqlite3.Connection) -> None:
+    """
+    Create the financial_ai table if it does not exist.
+    """
+
     cur = conn.cursor()
+
     cur.execute("""
         CREATE TABLE IF NOT EXISTS financial_ai (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,37 +90,68 @@ def _ensure_financial_ai_table(conn: sqlite3.Connection) -> None:
             updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+
     conn.commit()
 
 
 def save_financial_ai_report(review_id: int, content: str) -> None:
     """
-    Called from Financial Analyzer after 'Analyze Financials'.
+    Called from Financial Analyzer after Analyze Financials.
+
+    Saves the AI-generated financial narrative against
+    the relevant review ID.
     """
+
+    conn = None
+
     try:
         conn = _get_db_conn()
+
         _ensure_financial_ai_table(conn)
+
         cur = conn.cursor()
-        cur.execute("DELETE FROM financial_ai WHERE review_id=?", (int(review_id),))
+
+        # Replace the previous narrative for this review.
         cur.execute(
-            "INSERT INTO financial_ai (review_id, content) VALUES (?, ?)",
+            "DELETE FROM financial_ai WHERE review_id=?",
+            (int(review_id),)
+        )
+
+        cur.execute(
+            """
+            INSERT INTO financial_ai (review_id, content)
+            VALUES (?, ?)
+            """,
             (int(review_id), content or "")
         )
+
         conn.commit()
-        conn.close()
+
     except Exception:
-        # Never break user flow if AI persistence fails
+        # Do not interrupt the user's application workflow
+        # if financial AI persistence encounters an error.
         return
+
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def load_financial_ai_report(review_id: int) -> str:
     """
-    Used by PDF export to pull the saved AI narrative.
+    Retrieves the saved Financial Analyzer AI narrative
+    for inclusion in the diagnostic PDF report.
     """
+
+    conn = None
+
     try:
         conn = _get_db_conn()
+
         _ensure_financial_ai_table(conn)
+
         cur = conn.cursor()
+
         cur.execute("""
             SELECT content
             FROM financial_ai
@@ -103,27 +159,40 @@ def load_financial_ai_report(review_id: int) -> str:
             ORDER BY id DESC
             LIMIT 1
         """, (int(review_id),))
+
         row = cur.fetchone()
-        conn.close()
+
         if not row:
             return ""
+
         return (row["content"] or "").strip()
+
     except Exception:
         return ""
 
+    finally:
+        if conn is not None:
+            conn.close()
 
-# ----------------------------------------------------------
-# PDF helpers
-# ----------------------------------------------------------
+
+# ==========================================================
+# PDF HELPERS
+# ==========================================================
 
 def _project_root() -> str:
     # /app/core/pdf_engine.py -> /app
-    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))
+    )
 
 
 def _logo_path() -> str:
-    # User confirmed: assets/logo.png
-    return os.path.join(_project_root(), "assets", "logo.png")
+    # Logo location: assets/logo.png
+    return os.path.join(
+        _project_root(),
+        "assets",
+        "logo.png"
+    )
 
 
 def _safe_str(x: Any) -> str:
@@ -132,30 +201,41 @@ def _safe_str(x: Any) -> str:
 
 def _row_get(row: Any, key: str, default=None):
     """
-    Supports sqlite3.Row, dict-like, or tuple fallback.
+    Supports sqlite3.Row and dictionary-like records.
     """
+
     try:
         if isinstance(row, sqlite3.Row):
             return row[key] if key in row.keys() else default
+
         if isinstance(row, dict):
             return row.get(key, default)
+
     except Exception:
         pass
+
     return default
 
 
 def _fmt_num(x: Any, nd: int = 2) -> str:
     try:
         v = float(x)
+
         if abs(v) >= 1000:
             return f"{v:,.{nd}f}"
+
         return f"{v:.{nd}f}"
+
     except Exception:
         return "0.00"
 
 
 def _mean(values: List[float]) -> float:
-    vals = [v for v in values if isinstance(v, (int, float))]
+    vals = [
+        v for v in values
+        if isinstance(v, (int, float))
+    ]
+
     return sum(vals) / len(vals) if vals else 0.0
 
 
@@ -163,363 +243,1090 @@ def _normalize_industry(industry: str) -> str:
     return (industry or "").strip().lower()
 
 
-# ----------------------------------------------------------
-# Header / Footer drawing
-# ----------------------------------------------------------
+# ==========================================================
+# HEADER / FOOTER DRAWING
+# ==========================================================
 
-def _draw_header_footer(canvas, doc, brand_mode: str, title_text: str):
+def _draw_header_footer(
+    canvas,
+    doc,
+    brand_mode: str,
+    title_text: str
+):
+
     w, h = A4
 
-    # Brand colors (close to your Chumcred feel)
+    # Brand colours
     if (brand_mode or "").lower().startswith("chum"):
-        brand = colors.HexColor("#0B5E4A")  # deep green
-        accent = colors.HexColor("#E8F3EF")  # light green tint
+
+        brand = colors.HexColor("#0B5E4A")
+        accent = colors.HexColor("#E8F3EF")
+
     else:
-        brand = colors.HexColor("#1F2937")   # slate
-        accent = colors.HexColor("#F3F4F6")  # light gray
+
+        brand = colors.HexColor("#1F2937")
+        accent = colors.HexColor("#F3F4F6")
 
     # Header band
     canvas.saveState()
+
     canvas.setFillColor(accent)
-    canvas.rect(0, h - 2.1*cm, w, 2.1*cm, fill=1, stroke=0)
+
+    canvas.rect(
+        0,
+        h - 2.1 * cm,
+        w,
+        2.1 * cm,
+        fill=1,
+        stroke=0
+    )
 
     # Logo
     lp = _logo_path()
+
     if os.path.exists(lp):
+
         try:
-            canvas.drawImage(lp, 1.2*cm, h - 1.75*cm, width=3.0*cm, height=1.2*cm, mask="auto")
+
+            canvas.drawImage(
+                lp,
+                1.2 * cm,
+                h - 1.75 * cm,
+                width=3.0 * cm,
+                height=1.2 * cm,
+                mask="auto"
+            )
+
         except Exception:
             pass
 
-    # Title
+    # Report title
     canvas.setFillColor(brand)
+
     canvas.setFont("Helvetica-Bold", 12)
-    canvas.drawString(4.6*cm, h - 1.25*cm, title_text)
+
+    canvas.drawString(
+        4.6 * cm,
+        h - 1.25 * cm,
+        title_text
+    )
 
     # Footer
-    canvas.setFillColor(colors.HexColor("#6B7280"))
+    canvas.setFillColor(
+        colors.HexColor("#6B7280")
+    )
+
     canvas.setFont("Helvetica", 9)
-    canvas.drawString(1.2*cm, 1.0*cm, "© Chumcred Consulting | Confidential")
-    canvas.drawRightString(w - 1.2*cm, 1.0*cm, f"Page {doc.page}")
+
+    canvas.drawString(
+        1.2 * cm,
+        1.0 * cm,
+        "© Chumcred Consulting | Confidential"
+    )
+
+    canvas.drawRightString(
+        w - 1.2 * cm,
+        1.0 * cm,
+        f"Page {doc.page}"
+    )
+
     canvas.restoreState()
 
 
-# ----------------------------------------------------------
-# Main export function (called by Scoring Dashboard)
-# ----------------------------------------------------------
+# ==========================================================
+# MAIN PDF EXPORT FUNCTION
+# CALLED BY THE SCORING DASHBOARD
+# ==========================================================
 
-def export_report_to_pdf(review_id: int, brand_mode: str = "Chumcred") -> bytes:
+def export_report_to_pdf(
+    review_id: int,
+    brand_mode: str = "Chumcred"
+) -> bytes:
+
     """
-    Returns PDF bytes for the Diagnostic Report.
-    Scoring Dashboard already calls: export_report_to_pdf(review_id, brand_mode=...)
+    Generates the Business Performance Diagnostic Report.
+
+    Returns:
+        PDF document as bytes.
+
+    The Scoring Dashboard calls:
+
+        export_report_to_pdf(
+            review_id,
+            brand_mode=...
+        )
     """
+
+    # ------------------------------------------------------
+    # LOAD REVIEW
+    # ------------------------------------------------------
+
     review = get_review_by_id(int(review_id))
+
     if not review:
         raise ValueError("Review not found.")
 
-    company_name = _row_get(review, "company_name") or (review[1] if isinstance(review, (list, tuple)) and len(review) > 1 else "Company")
-    industry = _row_get(review, "industry") or (review[2] if isinstance(review, (list, tuple)) and len(review) > 2 else "")
-    created_at = _row_get(review, "created_at") or (review[3] if isinstance(review, (list, tuple)) and len(review) > 3 else "")
+    company_name = (
+        _row_get(review, "company_name")
+        or (
+            review[1]
+            if isinstance(review, (list, tuple))
+            and len(review) > 1
+            else "Company"
+        )
+    )
 
-    # Load KPI definitions (names/units)
+    industry = (
+        _row_get(review, "industry")
+        or (
+            review[2]
+            if isinstance(review, (list, tuple))
+            and len(review) > 2
+            else ""
+        )
+    )
+
+    created_at = (
+        _row_get(review, "created_at")
+        or (
+            review[3]
+            if isinstance(review, (list, tuple))
+            and len(review) > 3
+            else ""
+        )
+    )
+
+    # ------------------------------------------------------
+    # LOAD KPI DEFINITIONS
+    # ------------------------------------------------------
+
     kpi_defs: Dict[str, Dict[str, Any]] = {}
+
     if load_kpis:
+
         try:
             kpi_defs = load_kpis() or {}
+
         except Exception:
             kpi_defs = {}
 
-    # Data sources
-    inputs = get_kpi_inputs(int(review_id)) or {}  # dict(kpi_id -> value)
-    score_rows = get_scores(int(review_id)) or []  # list of rows {kpi_id, raw_value, score, pillar}
+    # ------------------------------------------------------
+    # LOAD FINANCIAL DATA
+    # ------------------------------------------------------
 
-    # Build score structures
+    inputs = (
+        get_kpi_inputs(int(review_id)) or {}
+    )
+
+    score_rows = (
+        get_scores(int(review_id)) or []
+    )
+
+    # ------------------------------------------------------
+    # BUILD KPI SCORE STRUCTURES
+    # ------------------------------------------------------
+
     kpi_scores: Dict[str, Dict[str, Any]] = {}
+
     for r in score_rows:
+
         kpi_id = _row_get(r, "kpi_id") or ""
+
         if not kpi_id:
             continue
+
         kpi_scores[kpi_id] = {
-            "raw_value": _row_get(r, "raw_value", inputs.get(kpi_id, 0.0)),
-            "score": _row_get(r, "score", 0),
-            "pillar": _row_get(r, "pillar", kpi_defs.get(kpi_id, {}).get("pillar", "")),
+
+            "raw_value": _row_get(
+                r,
+                "raw_value",
+                inputs.get(kpi_id, 0.0)
+            ),
+
+            "score": _row_get(
+                r,
+                "score",
+                0
+            ),
+
+            "pillar": _row_get(
+                r,
+                "pillar",
+                kpi_defs.get(kpi_id, {}).get(
+                    "pillar",
+                    ""
+                )
+            ),
         }
 
-    # Pillar averages + BHI
+    # ------------------------------------------------------
+    # CALCULATE PILLAR AVERAGES AND BHI
+    # ------------------------------------------------------
+
     pillar_map: Dict[str, List[float]] = {}
+
     all_scores: List[float] = []
+
     for k, info in kpi_scores.items():
+
         try:
             s = float(info.get("score", 0))
+
         except Exception:
             s = 0.0
-        pillar = _safe_str(info.get("pillar", ""))
+
+        pillar = _safe_str(
+            info.get("pillar", "")
+        )
+
         if pillar:
-            pillar_map.setdefault(pillar, []).append(s)
+
+            pillar_map.setdefault(
+                pillar,
+                []
+            ).append(s)
+
         all_scores.append(s)
 
-    pillar_avgs = {p: _mean(vals) for p, vals in pillar_map.items()}
-    bhi = _mean(list(pillar_avgs.values())) if pillar_avgs else _mean(all_scores)
+    pillar_avgs = {
+        p: _mean(vals)
+        for p, vals in pillar_map.items()
+    }
 
-    # Financial AI narrative (saved from Financial Analyzer)
-    fin_ai_text = load_financial_ai_report(int(review_id))
+    bhi = (
+        _mean(list(pillar_avgs.values()))
+        if pillar_avgs
+        else _mean(all_scores)
+    )
 
     # ------------------------------------------------------
-    # Styles
+    # LOAD FINANCIAL ANALYZER AI NARRATIVE
     # ------------------------------------------------------
+
+    fin_ai_text = load_financial_ai_report(
+        int(review_id)
+    )
+
+    # ======================================================
+    # REPORT STYLES
+    # ======================================================
+
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(
-        name="TitleCenter",
-        parent=styles["Title"],
-        alignment=TA_CENTER,
-        fontSize=20,
-        leading=24,
-        spaceAfter=12,
-    ))
-    styles.add(ParagraphStyle(
-        name="H1",
-        parent=styles["Heading1"],
-        fontSize=14,
-        textColor=colors.HexColor("#0B5E4A") if (brand_mode or "").lower().startswith("chum") else colors.HexColor("#111827"),
-        spaceBefore=8,
-        spaceAfter=8,
-    ))
-    styles.add(ParagraphStyle(
-        name="Body",
-        parent=styles["BodyText"],
-        fontSize=10.5,
-        leading=14,
-    ))
-    styles.add(ParagraphStyle(
-        name="Small",
-        parent=styles["BodyText"],
-        fontSize=9,
-        leading=12,
-        textColor=colors.HexColor("#374151"),
-    ))
 
-    # ------------------------------------------------------
-    # Build document
-    # ------------------------------------------------------
+    styles.add(
+        ParagraphStyle(
+            name="TitleCenter",
+            parent=styles["Title"],
+            alignment=TA_CENTER,
+            fontSize=20,
+            leading=24,
+            spaceAfter=12,
+        )
+    )
+
+    styles.add(
+        ParagraphStyle(
+            name="H1",
+            parent=styles["Heading1"],
+            fontSize=14,
+
+            textColor=(
+                colors.HexColor("#0B5E4A")
+                if (brand_mode or "").lower().startswith("chum")
+                else colors.HexColor("#111827")
+            ),
+
+            spaceBefore=8,
+            spaceAfter=8,
+        )
+    )
+
+    styles.add(
+        ParagraphStyle(
+            name="Body",
+            parent=styles["BodyText"],
+            fontSize=10.5,
+            leading=14,
+        )
+    )
+
+    styles.add(
+        ParagraphStyle(
+            name="Small",
+            parent=styles["BodyText"],
+            fontSize=9,
+            leading=12,
+            textColor=colors.HexColor("#374151"),
+        )
+    )
+
+    # ======================================================
+    # BUILD DOCUMENT
+    # ======================================================
+
     buf = io.BytesIO()
+
     doc = SimpleDocTemplate(
+
         buf,
+
         pagesize=A4,
-        leftMargin=1.4*cm,
-        rightMargin=1.4*cm,
-        topMargin=2.5*cm,
-        bottomMargin=1.6*cm,
+
+        leftMargin=1.4 * cm,
+
+        rightMargin=1.4 * cm,
+
+        topMargin=2.5 * cm,
+
+        bottomMargin=1.6 * cm,
+
         title=f"{company_name} Diagnostic Report",
+
         author="Chumcred Consulting",
     )
 
     def on_first_page(canvas, doc_):
-        # Cover page uses same header/footer but different title
-        _draw_header_footer(canvas, doc_, brand_mode, "BUSINESS PERFORMANCE DIAGNOSTIC REPORT")
+
+        _draw_header_footer(
+            canvas,
+            doc_,
+            brand_mode,
+            "BUSINESS PERFORMANCE DIAGNOSTIC REPORT"
+        )
 
     def on_later_pages(canvas, doc_):
-        _draw_header_footer(canvas, doc_, brand_mode, "BUSINESS PERFORMANCE DIAGNOSTIC REPORT")
+
+        _draw_header_footer(
+            canvas,
+            doc_,
+            brand_mode,
+            "BUSINESS PERFORMANCE DIAGNOSTIC REPORT"
+        )
 
     story: List[Any] = []
 
-    # ----------------------
+    # ======================================================
     # PAGE 1: COVER
-    # ----------------------
-    story.append(Spacer(1, 2.0*cm))
-    story.append(Paragraph("BUSINESS PERFORMANCE<br/>DIAGNOSTIC REPORT", styles["TitleCenter"]))
-    story.append(Spacer(1, 0.6*cm))
-    story.append(Paragraph(f"<b>{company_name}</b>", styles["Heading2"]))
-    story.append(Paragraph(f"Industry: {_safe_str(industry)}", styles["Body"]))
-    story.append(Paragraph(f"Report Date: {datetime.now().strftime('%d %b %Y')}", styles["Body"]))
+    # ======================================================
+
+    story.append(
+        Spacer(1, 2.0 * cm)
+    )
+
+    story.append(
+        Paragraph(
+            "BUSINESS PERFORMANCE<br/>DIAGNOSTIC REPORT",
+            styles["TitleCenter"]
+        )
+    )
+
+    story.append(
+        Spacer(1, 0.6 * cm)
+    )
+
+    story.append(
+        Paragraph(
+            f"<b>{company_name}</b>",
+            styles["Heading2"]
+        )
+    )
+
+    story.append(
+        Paragraph(
+            f"Industry: {_safe_str(industry)}",
+            styles["Body"]
+        )
+    )
+
+    story.append(
+        Paragraph(
+            f"Report Date: {datetime.now().strftime('%d %b %Y')}",
+            styles["Body"]
+        )
+    )
+
     if created_at:
-        story.append(Paragraph(f"Review Created: {_safe_str(created_at)}", styles["Small"]))
-    story.append(Spacer(1, 6.0*cm))
-    story.append(Paragraph(
-        "Prepared by: <b>Chumcred Consulting</b><br/>Confidential | For internal strategic use only",
-        styles["Small"]
-    ))
-    story.append(PageBreak())
 
-    # ----------------------
-    # PAGE 2: EXEC SUMMARY + FIN AI
-    # ----------------------
-    story.append(Paragraph("Executive Summary", styles["H1"]))
-    story.append(Paragraph(
-        "This report summarizes your KPI scoring results, pillar performance, and overall Business Health Index (BHI). "
-        "It highlights strengths, gaps, and practical actions to improve business performance.",
-        styles["Body"]
-    ))
-    story.append(Spacer(1, 0.3*cm))
+        story.append(
+            Paragraph(
+                f"Review Created: {_safe_str(created_at)}",
+                styles["Small"]
+            )
+        )
 
-    story.append(Paragraph("What is the Business Health Index (BHI)?", styles["H1"]))
-    story.append(Paragraph(
-        "BHI is a single indicator (derived from pillar averages and KPI scores) that shows how healthy the business is "
-        "across Financial, Customer, Operations, and People pillars. A higher score indicates stronger overall performance.",
-        styles["Body"]
-    ))
-    story.append(Spacer(1, 0.4*cm))
+    story.append(
+        Spacer(1, 6.0 * cm)
+    )
 
-    # Financial AI narrative (optional)
-    story.append(Paragraph("Financial Analyzer — AI Insights", styles["H1"]))
-    if fin_ai_text:
-        # keep it readable
-        for para in [p.strip() for p in fin_ai_text.split("\n") if p.strip()]:
-            story.append(Paragraph(f"• {para}", styles["Body"]))
-    else:
-        story.append(Paragraph(
-            "No Financial Analyzer AI narrative found yet. Run Financial Analyzer → Analyze Financials to generate insights.",
+    story.append(
+        Paragraph(
+            "Prepared by: <b>Chumcred Consulting</b>"
+            "<br/>Confidential | For internal strategic use only",
             styles["Small"]
-        ))
+        )
+    )
 
     story.append(PageBreak())
 
-    # ----------------------
+    # ======================================================
+    # PAGE 2: EXECUTIVE SUMMARY + FINANCIAL AI
+    # ======================================================
+
+    story.append(
+        Paragraph(
+            "Executive Summary",
+            styles["H1"]
+        )
+    )
+
+    story.append(
+        Paragraph(
+            "This report summarizes your KPI scoring results, "
+            "pillar performance, and overall Business Health Index (BHI). "
+            "It highlights strengths, gaps, and practical actions "
+            "to improve business performance.",
+            styles["Body"]
+        )
+    )
+
+    story.append(
+        Spacer(1, 0.3 * cm)
+    )
+
+    story.append(
+        Paragraph(
+            "What is the Business Health Index (BHI)?",
+            styles["H1"]
+        )
+    )
+
+    story.append(
+        Paragraph(
+            "BHI is a single indicator (derived from pillar averages "
+            "and KPI scores) that shows how healthy the business is "
+            "across Financial, Customer, Operations, and People pillars. "
+            "A higher score indicates stronger overall performance.",
+            styles["Body"]
+        )
+    )
+
+    story.append(
+        Spacer(1, 0.4 * cm)
+    )
+
+    # Financial AI narrative
+    story.append(
+        Paragraph(
+            "Financial Analyzer — AI Insights",
+            styles["H1"]
+        )
+    )
+
+    if fin_ai_text:
+
+        for para in [
+            p.strip()
+            for p in fin_ai_text.split("\n")
+            if p.strip()
+        ]:
+
+            story.append(
+                Paragraph(
+                    f"• {para}",
+                    styles["Body"]
+                )
+            )
+
+    else:
+
+        story.append(
+            Paragraph(
+                "No Financial Analyzer AI narrative found yet. "
+                "Run Financial Analyzer → Analyze Financials "
+                "to generate insights.",
+                styles["Small"]
+            )
+        )
+
+    story.append(PageBreak())
+
+    # ======================================================
     # PAGE 3: KPI SCORECARD + PILLARS + BHI
-    # ----------------------
-    story.append(Paragraph("Performance Snapshot", styles["H1"]))
+    # ======================================================
 
-    story.append(Spacer(1, 0.2*cm))
-    story.append(Paragraph(f"<b>Business Health Index (BHI):</b> {_fmt_num(bhi, 2)} / 5.00", styles["Body"]))
-    story.append(Spacer(1, 0.2*cm))
+    story.append(
+        Paragraph(
+            "Performance Snapshot",
+            styles["H1"]
+        )
+    )
 
-    # Pillar averages table
+    story.append(
+        Spacer(1, 0.2 * cm)
+    )
+
+    story.append(
+        Paragraph(
+            f"<b>Business Health Index (BHI):</b> "
+            f"{_fmt_num(bhi, 2)} / 5.00",
+            styles["Body"]
+        )
+    )
+
+    story.append(
+        Spacer(1, 0.2 * cm)
+    )
+
+    # ------------------------------------------------------
+    # PILLAR AVERAGES TABLE
+    # ------------------------------------------------------
+
     if pillar_avgs:
-        pillar_table_data = [["Pillar", "Average Score (1–5)"]]
+
+        pillar_table_data = [
+            ["Pillar", "Average Score (1–5)"]
+        ]
+
         for p in sorted(pillar_avgs.keys()):
-            pillar_table_data.append([p, _fmt_num(pillar_avgs[p], 2)])
 
-        t = Table(pillar_table_data, colWidths=[8.5*cm, 6.0*cm])
-        t.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0B5E4A") if (brand_mode or "").lower().startswith("chum") else colors.HexColor("#111827")),
-            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, 0), 10),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D1D5DB")),
-            ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#F9FAFB")),
-            ("FONTSIZE", (0, 1), (-1, -1), 9.5),
-            ("ALIGN", (1, 1), (1, -1), "RIGHT"),
-            ("PADDING", (0, 0), (-1, -1), 6),
-        ]))
-        story.append(KeepTogether([Paragraph("Pillar Averages", styles["H1"]), t]))
-        story.append(Spacer(1, 0.4*cm))
+            pillar_table_data.append(
+                [
+                    p,
+                    _fmt_num(pillar_avgs[p], 2)
+                ]
+            )
 
-    # KPI performance table
-    story.append(Paragraph("KPI Performance Table", styles["H1"]))
+        t = Table(
+            pillar_table_data,
+            colWidths=[
+                8.5 * cm,
+                6.0 * cm
+            ]
+        )
 
-    table_data = [["Pillar", "KPI", "Value", "Score"]]
-    # Prefer scored KPIs; else fall back to raw inputs
-    keys = list(kpi_scores.keys()) if kpi_scores else list(inputs.keys())
+        t.setStyle(
+            TableStyle([
+
+                (
+                    "BACKGROUND",
+                    (0, 0),
+                    (-1, 0),
+
+                    (
+                        colors.HexColor("#0B5E4A")
+                        if (brand_mode or "").lower().startswith("chum")
+                        else colors.HexColor("#111827")
+                    )
+                ),
+
+                (
+                    "TEXTCOLOR",
+                    (0, 0),
+                    (-1, 0),
+                    colors.white
+                ),
+
+                (
+                    "FONTNAME",
+                    (0, 0),
+                    (-1, 0),
+                    "Helvetica-Bold"
+                ),
+
+                (
+                    "FONTSIZE",
+                    (0, 0),
+                    (-1, 0),
+                    10
+                ),
+
+                (
+                    "GRID",
+                    (0, 0),
+                    (-1, -1),
+                    0.5,
+                    colors.HexColor("#D1D5DB")
+                ),
+
+                (
+                    "BACKGROUND",
+                    (0, 1),
+                    (-1, -1),
+                    colors.HexColor("#F9FAFB")
+                ),
+
+                (
+                    "FONTSIZE",
+                    (0, 1),
+                    (-1, -1),
+                    9.5
+                ),
+
+                (
+                    "ALIGN",
+                    (1, 1),
+                    (1, -1),
+                    "RIGHT"
+                ),
+
+                (
+                    "PADDING",
+                    (0, 0),
+                    (-1, -1),
+                    6
+                ),
+
+            ])
+        )
+
+        story.append(
+            KeepTogether([
+                Paragraph(
+                    "Pillar Averages",
+                    styles["H1"]
+                ),
+                t
+            ])
+        )
+
+        story.append(
+            Spacer(1, 0.4 * cm)
+        )
+
+    # ------------------------------------------------------
+    # KPI PERFORMANCE TABLE
+    # ------------------------------------------------------
+
+    story.append(
+        Paragraph(
+            "KPI Performance Table",
+            styles["H1"]
+        )
+    )
+
+    table_data = [
+        ["Pillar", "KPI", "Value", "Score"]
+    ]
+
+    # Prefer scored KPIs.
+    # Otherwise fall back to raw inputs.
+
+    keys = (
+        list(kpi_scores.keys())
+        if kpi_scores
+        else list(inputs.keys())
+    )
 
     for kpi_id in keys:
-        cfg = kpi_defs.get(kpi_id, {})
-        kpi_name = cfg.get("name", kpi_id)
-        pillar = (kpi_scores.get(kpi_id, {}).get("pillar") or cfg.get("pillar") or "")
-        raw_val = kpi_scores.get(kpi_id, {}).get("raw_value", inputs.get(kpi_id, 0.0))
-        score = kpi_scores.get(kpi_id, {}).get("score", "")
+
+        cfg = kpi_defs.get(
+            kpi_id,
+            {}
+        )
+
+        kpi_name = cfg.get(
+            "name",
+            kpi_id
+        )
+
+        pillar = (
+            kpi_scores.get(kpi_id, {}).get("pillar")
+            or cfg.get("pillar")
+            or ""
+        )
+
+        raw_val = (
+            kpi_scores.get(kpi_id, {}).get(
+                "raw_value",
+                inputs.get(kpi_id, 0.0)
+            )
+        )
+
+        score = (
+            kpi_scores.get(kpi_id, {}).get(
+                "score",
+                ""
+            )
+        )
 
         table_data.append([
+
             _safe_str(pillar),
+
             f"{kpi_name} ({kpi_id})",
+
             _fmt_num(raw_val, 2),
+
             _safe_str(score),
+
         ])
 
-    kpi_table = Table(table_data, colWidths=[3.2*cm, 8.1*cm, 3.0*cm, 2.2*cm])
-    kpi_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0B5E4A") if (brand_mode or "").lower().startswith("chum") else colors.HexColor("#111827")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, 0), 9.5),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D1D5DB")),
-        ("FONTSIZE", (0, 1), (-1, -1), 9),
-        ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#FFFFFF")),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("ALIGN", (2, 1), (3, -1), "RIGHT"),
-        ("PADDING", (0, 0), (-1, -1), 6),
-    ]))
+    kpi_table = Table(
+
+        table_data,
+
+        colWidths=[
+            3.2 * cm,
+            8.1 * cm,
+            3.0 * cm,
+            2.2 * cm
+        ]
+    )
+
+    kpi_table.setStyle(
+        TableStyle([
+
+            (
+                "BACKGROUND",
+                (0, 0),
+                (-1, 0),
+
+                (
+                    colors.HexColor("#0B5E4A")
+                    if (brand_mode or "").lower().startswith("chum")
+                    else colors.HexColor("#111827")
+                )
+            ),
+
+            (
+                "TEXTCOLOR",
+                (0, 0),
+                (-1, 0),
+                colors.white
+            ),
+
+            (
+                "FONTNAME",
+                (0, 0),
+                (-1, 0),
+                "Helvetica-Bold"
+            ),
+
+            (
+                "FONTSIZE",
+                (0, 0),
+                (-1, 0),
+                9.5
+            ),
+
+            (
+                "GRID",
+                (0, 0),
+                (-1, -1),
+                0.5,
+                colors.HexColor("#D1D5DB")
+            ),
+
+            (
+                "FONTSIZE",
+                (0, 1),
+                (-1, -1),
+                9
+            ),
+
+            (
+                "BACKGROUND",
+                (0, 1),
+                (-1, -1),
+                colors.HexColor("#FFFFFF")
+            ),
+
+            (
+                "VALIGN",
+                (0, 0),
+                (-1, -1),
+                "TOP"
+            ),
+
+            (
+                "ALIGN",
+                (2, 1),
+                (3, -1),
+                "RIGHT"
+            ),
+
+            (
+                "PADDING",
+                (0, 0),
+                (-1, -1),
+                6
+            ),
+
+        ])
+    )
+
     story.append(kpi_table)
+
     story.append(PageBreak())
 
-    # ----------------------
-    # PAGE 4: SWOT (derived if no stored SWOT exists)
-    # ----------------------
-    story.append(Paragraph("SWOT Analysis", styles["H1"]))
+    # ======================================================
+    # PAGE 4: SWOT ANALYSIS
+    # ======================================================
 
-    # Derive from KPI scores (simple but useful)
+    story.append(
+        Paragraph(
+            "SWOT Analysis",
+            styles["H1"]
+        )
+    )
+
+    # Derive SWOT from KPI scores
+
     scored_items = []
-    for kpi_id, info in kpi_scores.items():
-        cfg = kpi_defs.get(kpi_id, {})
-        name = cfg.get("name", kpi_id)
-        try:
-            s = float(info.get("score", 0))
-        except Exception:
-            s = 0.0
-        scored_items.append((s, kpi_id, name, info.get("pillar", "")))
 
-    scored_items.sort(reverse=True, key=lambda x: x[0])
+    for kpi_id, info in kpi_scores.items():
+
+        cfg = kpi_defs.get(
+            kpi_id,
+            {}
+        )
+
+        name = cfg.get(
+            "name",
+            kpi_id
+        )
+
+        try:
+
+            s = float(
+                info.get("score", 0)
+            )
+
+        except Exception:
+
+            s = 0.0
+
+        scored_items.append(
+            (
+                s,
+                kpi_id,
+                name,
+                info.get("pillar", "")
+            )
+        )
+
+    scored_items.sort(
+        reverse=True,
+        key=lambda x: x[0]
+    )
+
     strengths = scored_items[:2]
-    weaknesses = list(reversed(scored_items[-2:])) if len(scored_items) >= 2 else scored_items
+
+    weaknesses = (
+        list(reversed(scored_items[-2:]))
+        if len(scored_items) >= 2
+        else scored_items
+    )
+
+    # ------------------------------------------------------
+    # BULLET HELPER
+    # ------------------------------------------------------
 
     def _bullet(items: List[str]) -> List[Any]:
+
         out = []
+
         for it in items:
-            out.append(Paragraph(f"• {it}", styles["Body"]))
+
+            out.append(
+                Paragraph(
+                    f"• {it}",
+                    styles["Body"]
+                )
+            )
+
         return out
 
+    # ------------------------------------------------------
+    # STRENGTHS
+    # ------------------------------------------------------
+
     strengths_txt = []
+
     for s, k, name, p in strengths:
-        strengths_txt.append(f"Strong performance in {name} ({k}) — score {s:.0f} ({p}).")
+
+        strengths_txt.append(
+            f"Strong performance in {name} "
+            f"({k}) — score {s:.0f} ({p})."
+        )
+
+    # ------------------------------------------------------
+    # WEAKNESSES
+    # ------------------------------------------------------
+
     weaknesses_txt = []
+
     for s, k, name, p in weaknesses:
-        weaknesses_txt.append(f"Improvement needed in {name} ({k}) — score {s:.0f} ({p}).")
+
+        weaknesses_txt.append(
+            f"Improvement needed in {name} "
+            f"({k}) — score {s:.0f} ({p})."
+        )
+
+    # ------------------------------------------------------
+    # OPPORTUNITIES
+    # ------------------------------------------------------
 
     opp_txt = [
-        "Use targeted initiatives to lift weak KPIs by 1–2 score bands over the next quarter.",
-        "Automate tracking and monthly review cadence to improve consistency of execution.",
+
+        "Use targeted initiatives to lift weak KPIs "
+        "by 1–2 score bands over the next quarter.",
+
+        "Automate tracking and monthly review cadence "
+        "to improve consistency of execution.",
+
     ]
+
+    # ------------------------------------------------------
+    # THREATS
+    # ------------------------------------------------------
+
     threat_txt = [
-        "Weak customer/operations performance can reduce profitability and growth if not addressed quickly.",
-        "Talent attrition or skill gaps may slow execution if People pillar is not stabilized.",
+
+        "Weak customer/operations performance can reduce "
+        "profitability and growth if not addressed quickly.",
+
+        "Talent attrition or skill gaps may slow execution "
+        "if People pillar is not stabilized.",
+
     ]
 
-    story.append(Paragraph("<b>Strengths</b>", styles["Body"]))
-    story.extend(_bullet(strengths_txt or ["No scored strengths available yet."]))
-    story.append(Spacer(1, 0.2*cm))
+    # ------------------------------------------------------
+    # DISPLAY SWOT
+    # ------------------------------------------------------
 
-    story.append(Paragraph("<b>Weaknesses</b>", styles["Body"]))
-    story.extend(_bullet(weaknesses_txt or ["No scored weaknesses available yet."]))
-    story.append(Spacer(1, 0.2*cm))
+    story.append(
+        Paragraph(
+            "<b>Strengths</b>",
+            styles["Body"]
+        )
+    )
 
-    story.append(Paragraph("<b>Opportunities</b>", styles["Body"]))
-    story.extend(_bullet(opp_txt))
-    story.append(Spacer(1, 0.2*cm))
+    story.extend(
+        _bullet(
+            strengths_txt or [
+                "No scored strengths available yet."
+            ]
+        )
+    )
 
-    story.append(Paragraph("<b>Threats</b>", styles["Body"]))
-    story.extend(_bullet(threat_txt))
+    story.append(
+        Spacer(1, 0.2 * cm)
+    )
+
+    story.append(
+        Paragraph(
+            "<b>Weaknesses</b>",
+            styles["Body"]
+        )
+    )
+
+    story.extend(
+        _bullet(
+            weaknesses_txt or [
+                "No scored weaknesses available yet."
+            ]
+        )
+    )
+
+    story.append(
+        Spacer(1, 0.2 * cm)
+    )
+
+    story.append(
+        Paragraph(
+            "<b>Opportunities</b>",
+            styles["Body"]
+        )
+    )
+
+    story.extend(
+        _bullet(opp_txt)
+    )
+
+    story.append(
+        Spacer(1, 0.2 * cm)
+    )
+
+    story.append(
+        Paragraph(
+            "<b>Threats</b>",
+            styles["Body"]
+        )
+    )
+
+    story.extend(
+        _bullet(threat_txt)
+    )
+
     story.append(PageBreak())
 
-    # ----------------------
+    # ======================================================
     # PAGE 5: ACTIONS / RECOMMENDATIONS
-    # ----------------------
-    story.append(Paragraph("Recommendations & Action Plan", styles["H1"]))
+    # ======================================================
+
+    story.append(
+        Paragraph(
+            "Recommendations & Action Plan",
+            styles["H1"]
+        )
+    )
 
     recs = []
+
     if weaknesses:
+
         for s, k, name, p in weaknesses:
-            recs.append(f"Create a 30–60 day improvement plan for {name} ({k}) under the {p} pillar.")
+
+            recs.append(
+                f"Create a 30–60 day improvement plan "
+                f"for {name} ({k}) under the {p} pillar."
+            )
+
     recs.extend([
-        "Set monthly KPI governance: owners, targets, variance review, and corrective actions.",
-        "Link KPI performance to operational initiatives and track progress weekly.",
-        "Re-run scoring after updates to measure impact and update the board narrative."
+
+        "Set monthly KPI governance: owners, targets, "
+        "variance review, and corrective actions.",
+
+        "Link KPI performance to operational initiatives "
+        "and track progress weekly.",
+
+        "Re-run scoring after updates to measure impact "
+        "and update the board narrative."
+
     ])
 
-    story.extend(_bullet(recs))
+    story.extend(
+        _bullet(recs)
+    )
 
-    story.append(Spacer(1, 0.4*cm))
-    story.append(Paragraph("End of Report", styles["Small"]))
+    story.append(
+        Spacer(1, 0.4 * cm)
+    )
 
-    # Build PDF
-    doc.build(story, onFirstPage=on_first_page, onLaterPages=on_later_pages)
+    story.append(
+        Paragraph(
+            "End of Report",
+            styles["Small"]
+        )
+    )
+
+    # ======================================================
+    # GENERATE PDF
+    # ======================================================
+
+    doc.build(
+
+        story,
+
+        onFirstPage=on_first_page,
+
+        onLaterPages=on_later_pages
+
+    )
+
     pdf_bytes = buf.getvalue()
+
     buf.close()
+
     return pdf_bytes

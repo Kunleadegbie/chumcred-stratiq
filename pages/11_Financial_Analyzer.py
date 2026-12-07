@@ -1,4 +1,4 @@
-# pages/11_Financial_Analyzer.py — Financial Analyzer V2.2.4
+# pages/11_Financial_Analyzer.py — Financial Analyzer V2.2.6
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ from db.repository import (
 from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
 from components.sidebar import render_sidebar
 from components.styling import apply_talentiq_sidebar_style
+from components.advisory_workspace import render_findings, session_narrative, permitted_reviews
+from db.repository import get_reviews
 
 
 st.set_page_config(page_title="Financial Analyzer", layout="wide")
@@ -45,6 +47,17 @@ if "active_review" not in st.session_state:
     st.stop()
 
 review_id = int(st.session_state["active_review"])
+
+# Match the executive workspace's owner-scoped access for non-admin accounts.
+if role != "Admin":
+    try:
+        accessible_ids = {int(r[0]) for r in permitted_reviews(get_reviews() or [], user)}
+    except Exception:
+        st.error("Review access could not be verified.")
+        st.stop()
+    if review_id not in accessible_ids:
+        st.error("This review is not assigned to your account.")
+        st.stop()
 
 # Reload review-specific data whenever the active review changes. Widget keys
 # are also review-specific so one company's values cannot bleed into another.
@@ -548,26 +561,12 @@ if results:
             _comparison_chart({"Total assets": analysis_data.get("assets"), "Equity": analysis_data.get("equity"), "Total debt": analysis_data.get("debt"), "Current assets": analysis_data.get("current_assets"), "Current liabilities": analysis_data.get("current_liabilities")}, unit)
             st.caption("Selected balances are not additive. Current ratio and debt-to-assets are shown in the indicators above.")
 
-    st.subheader("🤖 Financial Advisor")
+    st.subheader("Financial advisory insights")
     ai_status = st.session_state.get("finance_ai_status", "not_run")
-    if ai_status == "generated":
-        st.success("AI commentary generated successfully. Rule-based findings remain separately identified.")
-    else:
-        st.info("AI commentary is unavailable or has not been generated. The report retains rule-based findings and data-quality warnings.")
-    for message in (st.session_state.get("finance_insights") or []):
-        st.info(message)
-
-    st.subheader("🚨 Financial Risk Alerts")
-    alerts = st.session_state.get("finance_alerts") or []
-    if not alerts:
-        st.success("No configured financial risk alerts were triggered. This does not, by itself, establish that the company is risk-free.")
-    for level, message in alerts:
-        if level == "CRITICAL":
-            st.error(message)
-        elif level == "HIGH":
-            st.warning(message)
-        else:
-            st.info(f"{level}: {message}")
+    narrative = session_narrative(st.session_state.get("finance_insights"), ai_status)
+    render_findings(results, narrative, "session" if narrative else ai_status, unit=_reporting_unit(analysis_data), inline=True)
+    if role in ("Admin", "CEO"):
+        st.page_link("pages/9_Advisor.py", label="Open dedicated AI Advisory Workspace")
 
 st.divider()
 if st.button("➡️ Open KPI Data Input", key=f"open_kpi_input_{review_id}"):

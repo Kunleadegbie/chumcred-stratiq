@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 
@@ -179,7 +180,13 @@ else:
 # to zero by an Excel import.
 st.subheader("📤 Upload Completed Template")
 uploaded = st.file_uploader("Upload Excel File", type=["xlsx"], key=f"financial_upload_{review_id}")
-if uploaded is not None:
+# Process each selected workbook once, rather than reimporting it on every
+# widget interaction. Clearing the uploader permits an intentional reimport.
+upload_marker = f"_financial_upload_digest_{review_id}"
+upload_digest = hashlib.sha256(uploaded.getvalue()).hexdigest() if uploaded is not None else None
+if uploaded is None:
+    st.session_state.pop(upload_marker, None)
+if uploaded is not None and st.session_state.get(upload_marker) != upload_digest:
     try:
         parsed = parse_financial_excel(uploaded)
         rev = parsed["Income_Statement"]
@@ -205,6 +212,7 @@ if uploaded is not None:
         _seed_series_widgets("profit", merged.get("profit"))
         for key in ("assets", "equity", "current_assets", "current_liabilities", "debt", "ocf", "capex"):
             st.session_state[f"fin_{review_id}_{key}"] = _as_number(merged.get(key))
+        st.session_state[upload_marker] = upload_digest
         st.success("Financial statement data loaded. Existing manual KPI assessment values were preserved.")
         st.rerun()
     except Exception as exc:
@@ -214,27 +222,56 @@ st.divider()
 st.subheader("Financial Reporting Basis")
 currency_options = ["Not specified", "NGN", "USD", "GHS", "GBP", "EUR", "Other"]
 scale_options = ["Not specified", "Units", "Thousands", "Millions", "Billions"]
-saved_currency = str(financial_raw.get("currency_code") or "Not specified")
-saved_scale = str(financial_raw.get("amount_scale") or "Not specified")
-currency_index = currency_options.index(saved_currency) if saved_currency in currency_options else 0
-scale_index = scale_options.index(saved_scale) if saved_scale in scale_options else 0
+# Seed review-specific widgets from persisted values only when absent. Keep
+# widget defaults stable across reruns, independent of the latest DB payload.
+basis_keys = {
+    "currency_code": f"fin_{review_id}_currency_code",
+    "amount_scale": f"fin_{review_id}_amount_scale",
+}
+for field, options in (("currency_code", currency_options), ("amount_scale", scale_options)):
+    widget_key = basis_keys[field]
+    if widget_key not in st.session_state or st.session_state[widget_key] not in options:
+        saved_value = financial_raw.get(field)
+        st.session_state[widget_key] = saved_value if saved_value in options else "Not specified"
+
+
+def _save_reporting_basis(review, currency, scale):
+    """Persist only reporting metadata, retaining existing financial and KPI values."""
+    latest = load_financial_raw(review) or {}
+    if not isinstance(latest, dict):
+        raise ValueError("The saved financial payload is not a dictionary.")
+    updated = dict(latest)
+    updated.update({"currency_code": currency, "amount_scale": scale})
+    save_financial_raw(review, updated)
+    verified = load_financial_raw(review) or {}
+    if verified.get("currency_code") != currency or verified.get("amount_scale") != scale:
+        raise RuntimeError("Reporting basis could not be verified after saving.")
+    return verified
+
+
 basis_col1, basis_col2 = st.columns(2)
 with basis_col1:
     currency_code = st.selectbox(
-        "Statement currency",
-        currency_options,
-        index=currency_index,
-        key=f"fin_{review_id}_currency_code",
+        "Statement currency", currency_options, key=basis_keys["currency_code"],
         help="Select the currency shown in the source financial statements. StratIQ will not infer it from company location.",
     )
 with basis_col2:
     amount_scale = st.selectbox(
-        "Amount scale",
-        scale_options,
-        index=scale_index,
-        key=f"fin_{review_id}_amount_scale",
+        "Amount scale", scale_options, key=basis_keys["amount_scale"],
         help="Select whether the figures are units, thousands, millions or billions. The report will disclose this basis.",
     )
+if st.button("Save Reporting Basis", key=f"save_reporting_basis_{review_id}"):
+    try:
+        financial_raw = _save_reporting_basis(review_id, currency_code, amount_scale)
+        st.session_state["fin_excel"] = financial_raw
+        if isinstance(st.session_state.get("finance_data"), dict):
+            st.session_state["finance_data"] = dict(st.session_state["finance_data"], currency_code=currency_code, amount_scale=amount_scale)
+        st.success(f"Reporting basis saved and verified: {currency_code} / {amount_scale}.")
+    except Exception:
+        st.error("Reporting basis could not be saved and verified. Please retry or contact the administrator.")
+
+saved_basis = load_financial_raw(review_id) or {}
+st.caption(f"Saved reporting basis: {saved_basis.get('currency_code') or 'Not specified'} / {saved_basis.get('amount_scale') or 'Not specified'}")
 if currency_code == "Not specified" or amount_scale == "Not specified":
     st.info("Currency and/or amount scale has not been confirmed. The executive report will not assume NGN or another unit.")
 

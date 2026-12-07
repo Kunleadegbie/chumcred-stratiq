@@ -1,91 +1,16 @@
 import streamlit as st
-
-from core.roles import ROLE_PAGES
-from db.repository import get_reviews, get_scores, get_review_by_id
-from core.benchmarking import compare_to_benchmark
-from core.swot_engine import generate_swot
-
-
-# ---------------- Auth Guard ----------------
-if "user" not in st.session_state:
-    st.switch_page("pages/Login.py")
-    st.stop()
-
-
-# ---------------- Role Guard ----------------
-role = st.session_state["user"]["role"]
-
-page_name = "6_SWOT"
-
-if page_name not in ROLE_PAGES.get(role, []):
-    st.error("⛔ Access denied.")
-    st.stop()
-
-from components.styling import apply_talentiq_sidebar_style
-apply_talentiq_sidebar_style()
-
-# ---------------- Sidebar ----------------
-from components.sidebar import render_sidebar
-render_sidebar()
-
-
-# ---------------- Main ----------------
-st.title("🧭 SWOT Analysis")
-
-reviews = get_reviews()
-
-
-if not reviews:
-    st.warning("No reviews found.")
-    st.info("Please create a review first.")
-    st.stop()
-
-review_map = {
-    f"{r[1]} (#{r[0]})": r[0]
-    for r in reviews
-}
-
-selected = st.selectbox(
-    "Select Review",
-    list(review_map.keys())
-)
-
-review_id = review_map[selected]
-
-st.session_state["active_review"] = review_id
-
-
-review = get_review_by_id(review_id)
-
-industry = review[2]
-
-
-scores = get_scores(review_id)
-
-if not scores:
-    st.warning("No scoring data found.")
-    st.info("Please complete: Data Input → Scoring → Benchmarking")
-    st.stop()
-
-
-bench = compare_to_benchmark(scores, industry)
-
-swot = generate_swot(scores, bench)
-
-for k, v in swot.items():
-
-    st.subheader(k)
-
-    if v:
-        for item in v:
-            st.write("•", item)
-    else:
-        st.write("None identified.")
-
-# other imports
-from components.footer import render_footer
-
-# page code ...
-
+from components.enterprise_pages import setup, select_assessment, benchmark_rows, strategic_findings, render_footer
+user = setup('pages/6_SWOT.py','Strategic SWOT Analysis','STRATEGIC ADVISORY / Evidence and hypotheses')
+review, card = select_assessment(user,'siq_swot_review')
+findings = strategic_findings(card,benchmark_rows(card,review[2]))
+st.caption('Strengths and weaknesses are based on scored KPIs. Opportunities and threats are investigation hypotheses, not verified external market findings.')
+for pair in (list(findings.items())[:2],list(findings.items())[2:]):
+    for col,(name,items) in zip(st.columns(2),pair):
+        with col:
+            with st.container(border=True):
+                st.subheader(name)
+                st.metric('Identified items',len(items))
+                for item in items: st.text(item)
+                if not items: st.caption('None identified from available evidence.')
+st.page_link('pages/7_Recommendations.py',label='Open management recommendations')
 render_footer()
-

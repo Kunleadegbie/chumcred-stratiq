@@ -6,6 +6,7 @@ from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
 from components.styling import apply_talentiq_sidebar_style
 from components.sidebar import render_sidebar
 from components.footer import render_footer
+from components.advisory_workspace import permitted_reviews
 from core.scoring_engine import compute_scorecard
 from core.pdf_engine import export_report_to_pdf
 from db.repository import (
@@ -111,7 +112,7 @@ st.title("KPI Performance Intelligence")
 st.caption("STRATIQ / PERFORMANCE INTELLIGENCE / Executive scorecard")
 st.caption("One authoritative scoring engine is used for KPI scores, pillar averages and the Business Health Index.")
 
-reviews = get_reviews()
+reviews = permitted_reviews(get_reviews() or [], user)
 if not reviews:
     st.warning("No reviews found yet. Start with New Review, then complete the KPI Data Input.")
     render_footer()

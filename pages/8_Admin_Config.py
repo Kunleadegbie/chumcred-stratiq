@@ -44,8 +44,8 @@ if PAGE_NAME not in ROLE_PAGES.get(role, []):
 apply_talentiq_sidebar_style()
 render_sidebar()
 
-st.title("⚙️ System Configuration (Admin)")
-st.caption("Manage system settings and user governance")
+st.title("Administration & Governance")
+st.caption("STRATIQ / ACCOUNT & ADMINISTRATION / Configuration and user governance")
 
 
 # ==================================================
@@ -128,12 +128,13 @@ st.divider()
 # UPLOAD FILES
 # ==================================================
 
-st.subheader("⬆️ Upload Configuration")
+st.subheader("Controlled configuration updates")
+st.warning("Configuration changes affect assessment methodology. Validate and retain an approved copy before applying. Runtime files may not persist across redeployments.")
 
 
 kpi_upload = st.file_uploader("Upload KPI JSON", type=["json"])
 
-if kpi_upload:
+if kpi_upload and st.button("Apply KPI configuration", key="apply_kpi_config"):
 
     ok, msg = save_uploaded_file(kpi_upload, KPI_FILE)
 
@@ -145,7 +146,7 @@ if kpi_upload:
 
 pillar_upload = st.file_uploader("Upload Pillar Weights JSON", type=["json"])
 
-if pillar_upload:
+if pillar_upload and st.button("Apply pillar weights", key="apply_pillar_config"):
 
     ok, msg = save_uploaded_file(pillar_upload, PILLAR_FILE)
 
@@ -201,7 +202,7 @@ if st.button("Validate"):
 # ==================================================
 
 st.divider()
-st.subheader("👥 User Management")
+st.subheader("User access management")
 
 
 users = get_all_users()

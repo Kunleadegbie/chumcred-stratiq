@@ -27,7 +27,8 @@ apply_talentiq_sidebar_style()
 # UI
 # ==================================================
 
-st.title("📝 Create Account")
+st.title("Request StratIQ Access")
+st.caption("Enterprise workspace | Account registration")
 
 st.info(
     "After registration, your account must be approved by an administrator "
@@ -35,7 +36,8 @@ st.info(
 )
 
 
-st.image("assets/logo.png", width=120)
+st.image("assets/logo.png", width=150)
+st.page_link("pages/Login.py", label="Return to sign in")
 
 # ==================================================
 # FORM
@@ -48,7 +50,7 @@ with st.form("register_form"):
     password = st.text_input("Password", type="password")
     confirm = st.text_input("Confirm Password", type="password")
 
-    submit = st.form_submit_button("Register")
+    submit = st.form_submit_button("Submit access request", type="primary")
 
 
 # ==================================================
@@ -89,4 +91,4 @@ if submit:
 
     except Exception:
 
-        st.error("Email already exists.")
+        st.error("Registration could not be completed. Contact your administrator if the problem persists.")

@@ -10,12 +10,14 @@ st.set_page_config(page_title="Login", layout="centered")
 
 apply_talentiq_sidebar_style()
 
-st.title("🔐 Login")
+st.image("assets/logo.png", width=150)
+st.title("Welcome to StratIQ")
+st.caption("Enterprise business & financial intelligence | Secure workspace access")
 
 email = st.text_input("Email", placeholder="you@company.com")
 password = st.text_input("Password", type="password")
 
-if st.button("Login"):
+if st.button("Sign in", type="primary", use_container_width=True):
 
     result = authenticate(email, password)
 
@@ -32,4 +34,5 @@ if st.button("Login"):
     st.success("✅ Login successful.")
     st.switch_page("pages/1_Home.py")
 
+st.page_link("pages/Register.py", label="Request an account")
 render_footer()

@@ -34,6 +34,9 @@ if "user" not in st.session_state:
 user = st.session_state["user"]
 user_id = user["id"]
 role = user["role"]
+if role not in ("Admin", "Analyst"):
+    st.error("Access denied.")
+    st.stop()
 
 
 # ==================================================
@@ -62,7 +65,9 @@ if role != "Admin" and not can_create_review(user_id, role):
 apply_talentiq_sidebar_style()
 render_sidebar()
 
-st.title("➕ Create New Company Review")
+st.title("Create Company Assessment")
+st.caption("STRATIQ / WORKSPACE / Company onboarding")
+st.info("Create a company-specific assessment, then add financial statements and KPI evidence.")
 
 
 # ==================================================
@@ -133,7 +138,8 @@ if submit:
 
     review_id = create_review(
         company_name=company_name.strip(),
-        industry=industry
+        industry=industry,
+        created_by=user_id
     )
 
 
@@ -141,6 +147,7 @@ if submit:
 
 
     st.session_state["active_review"] = review_id
+    st.session_state.pop("selected_review_label", None)
 
 
     st.switch_page("pages/3_Data_Input.py")

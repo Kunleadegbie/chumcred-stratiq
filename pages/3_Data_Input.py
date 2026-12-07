@@ -7,6 +7,7 @@ from core.kpi_registry import load_kpis
 from components.styling import apply_talentiq_sidebar_style
 from components.sidebar import render_sidebar
 from components.footer import render_footer
+from components.advisory_workspace import permitted_reviews
 
 
 # ---------------- Authentication and existing role permissions ----------------
@@ -23,13 +24,14 @@ if "pages/3_Data_Input.py" not in allowed_paths:
 
 apply_talentiq_sidebar_style()
 render_sidebar()
-st.title("📝 KPI Data Input")
+st.title("KPI Assessment Workspace")
+st.caption("STRATIQ / PERFORMANCE INTELLIGENCE / Recorded evidence")
 st.caption("Blank values are treated as missing, not as zero. Existing values are not overwritten by blank submissions.")
 
 if st.session_state.pop("_kpi_flash_saved", False):
     st.success("KPI data saved.")
 
-reviews = get_reviews()
+reviews = permitted_reviews(get_reviews() or [], user)
 if not reviews:
     st.warning("Create a review first.")
     render_footer()
@@ -57,11 +59,19 @@ st.session_state["active_review"] = review_id
 kpis = load_kpis()
 existing = get_kpi_inputs(review_id) or {}
 
+a, b = st.columns(2)
+a.metric("Configured KPIs", len(kpis))
+b.metric("Recorded inputs", sum(existing.get(k) is not None for k in kpis))
 st.subheader("Enter KPI Values")
 
 with st.form(f"kpi_form_{review_id}", clear_on_submit=False):
     inputs = {}
-    for kpi_id, config in kpis.items():
+    previous_pillar = None
+    for kpi_id, config in sorted(kpis.items(), key=lambda item: str(item[1].get("pillar", "Other"))):
+        pillar = str(config.get("pillar", "Other"))
+        if pillar != previous_pillar:
+            st.markdown(f"**{pillar.title()}**")
+            previous_pillar = pillar
         label = f"{config.get('name', kpi_id)} ({kpi_id})"
         raw_default = existing.get(kpi_id)
         try:
@@ -85,7 +95,7 @@ with st.form(f"kpi_form_{review_id}", clear_on_submit=False):
             key=widget_key,
         )
 
-    submitted = st.form_submit_button("Save KPI Data")
+    submitted = st.form_submit_button("Save supplied KPI values", type="primary")
 
 if submitted:
     saved_count = 0

@@ -33,7 +33,9 @@ user_id = user["id"]
 apply_talentiq_sidebar_style()
 render_sidebar()
 
-st.title("💳 Subscription Plans")
+st.title("Plans & Subscription")
+st.caption("STRATIQ / ACCOUNT & ADMINISTRATION / Plan entitlements")
+st.info("Plan selection uses the existing subscription workflow. No online payment is collected on this screen.")
 
 
 # ==================================================
@@ -74,7 +76,7 @@ for col, (plan, info) in zip(cols, plans.items()):
 
         st.subheader(plan)
 
-        st.metric("Price (₦)", f"{info['price']:,}")
+        st.metric("Annual plan price (₦)", f"{info['price']:,}")
 
         st.write(f"Max Reviews: {info['max_reviews']}")
         st.write(f"Max Exports: {info['max_exports']}")
@@ -83,7 +85,7 @@ for col, (plan, info) in zip(cols, plans.items()):
         st.divider()
 
 
-        if st.button(f"Subscribe to {plan}"):
+        if st.button(f"Select {plan} plan"):
 
             start = date.today()
             end = start + timedelta(days=365)

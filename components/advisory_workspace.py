@@ -101,54 +101,166 @@ def session_narrative(insights, status):
     return None
 
 
+def _advisory_summary(label, value, detail, tone='teal'):
+    """Compact, safely escaped presentation cards; no external content or scripts."""
+    from html import escape
+    palette = {
+        'teal': ('#e7f5f2', '#086a66'),
+        'navy': ('#eaf0f8', '#254c73'),
+        'amber': ('#fff5e1', '#875309'),
+        'neutral': ('#f0f3f6', '#475569'),
+        'red': ('#fcecec', '#a32f38'),
+    }
+    bg, ink = palette.get(tone, palette['neutral'])
+    st.markdown(
+        f'<div style="background:white;border:1px solid #dce5ed;border-radius:12px;'
+        f'padding:14px 16px;min-height:115px;box-shadow:0 2px 8px #10263d0a;'
+        f'border-top:3px solid {ink};">'
+        f'<div style="font-size:.78rem;color:{ink};font-weight:700;letter-spacing:.025em;">{escape(str(label))}</div>'
+        f'<div style="font-size:1.75rem;font-weight:750;color:#10263d;line-height:1.5;">{escape(str(value))}</div>'
+        f'<div style="font-size:.78rem;color:#475569;background:{bg};padding:5px 8px;'
+        f'border-radius:6px;">{escape(str(detail))}</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+_ALERT_ORDER = {'CRITICAL': 0, 'HIGH': 1, 'MEDIUM': 2, 'REVIEW': 3, 'LOW': 4}
+
+
+def _risk_row(level, message):
+    from html import escape
+    palette = {
+        'CRITICAL': ('#fce8e8', '#9b252e'),
+        'HIGH': ('#fce8e8', '#9b252e'),
+        'MEDIUM': ('#fff3da', '#805006'),
+        'REVIEW': ('#fff3da', '#805006'),
+        'LOW': ('#eef2f7', '#465a70'),
+    }
+    bg, ink = palette.get(level, ('#eef2f7', '#465a70'))
+    st.markdown(
+        f'<div style="display:flex;gap:10px;align-items:flex-start;padding:10px 12px;'
+        f'border:1px solid #dce5ed;border-left:4px solid {ink};background:#fff;'
+        f'border-radius:8px;margin:0 0 4px 0;color:#172f46;">'
+        f'<span style="flex-shrink:0;background:{bg};color:{ink};padding:3px 7px;'
+        f'border-radius:5px;font-size:.72rem;font-weight:750;">{escape(str(level))}</span>'
+        f'<span style="font-size:.89rem;line-height:1.5;overflow-wrap:anywhere;">{escape(str(message))}</span></div>',
+        unsafe_allow_html=True,
+    )
+
+
 def render_findings(results, narrative=None, state='not_run', *, unit='Not specified', inline=False):
-    quality = results.get('data_quality_warnings') or []
-    rules = generate_finance_insights(results, allow_ai=False).get('rule_insights', []) if results.get('available') else []
-    alerts = generate_finance_alerts(results)
+    """V2.2.7.1: shared, read-only executive advisory presentation."""
+    results = results or {}
+    available = bool(results.get('available'))
+    quality = results.get('data_quality_warnings') or results.get('warnings') or []
+    rules = generate_finance_insights(results, allow_ai=False).get('rule_insights', []) if available else []
+    alerts = sorted(generate_finance_alerts(results), key=lambda row: _ALERT_ORDER.get(row[0], 99))
+    sections = split_commentary(narrative)
+    missing = results.get('missing_fields') or []
+    severity_counts = {level: sum(1 for sev, _ in alerts if sev == level) for level in _ALERT_ORDER}
+    urgent = severity_counts['CRITICAL'] + severity_counts['HIGH']
+    risk_detail = ('Risk assessment unavailable' if not available and not alerts else
+                   f"{urgent} high / critical · {severity_counts['MEDIUM']} medium · {severity_counts['REVIEW']} review")
+    status_labels = {
+        'stale': 'Outdated evidence — regenerate',
+        'unverified': 'Evidence alignment unverified',
+        'session': 'Last completed session analysis',
+        'matched_metrics': 'Saved metrics match current metrics',
+    }
+    narrative_detail = status_labels.get(state, 'AI-generated; management review required') if sections else 'No successful narrative available'
+    narrative_tone = 'amber' if state in ('stale', 'unverified') else ('navy' if sections else 'neutral')
+    # Counts are derived from the current assessment, not demo figures.
+    with st.container():
+        summary = st.columns(3)
+        with summary[0]:
+            _advisory_summary('Rule-based findings', len(rules) if available else 'N/A',
+                              'Calculated from available indicators' if available else 'Financial inputs required', 'teal' if available else 'neutral')
+        with summary[1]:
+            _advisory_summary('AI commentary', 'Available' if sections else 'Unavailable', narrative_detail, narrative_tone)
+        with summary[2]:
+            _advisory_summary('Risk & reconciliation alerts', len(alerts) if available or alerts else 'N/A', risk_detail,
+                              'red' if urgent else ('amber' if alerts else 'neutral'))
+
     if quality:
         st.warning('Reconciliation required: profitability and affected financial conclusions are provisional until source statements are verified. Prioritise reconciliation over positive AI interpretations.')
     if state == 'stale':
         st.warning('Saved AI commentary differs from current calculated metrics or warnings. Regenerate in Financial Analyzer before relying on it.')
     elif state == 'unverified':
         st.warning('The saved AI commentary has no comparable evidence snapshot. Its alignment with current inputs cannot be verified.')
-    elif narrative:
-        st.caption('Saved AI-generated commentary. Review its conclusions against the source figures and current rule-based evidence.')
+    elif sections and state == 'session':
+        st.caption('AI-generated commentary from the last completed financial analysis in this session. Save & Analyze Financials after editing inputs to refresh the analysis.')
+    elif sections:
+        st.caption('Saved AI-generated commentary. Review conclusions against source figures; matching metrics do not establish full source provenance.')
     else:
-        st.info('No successful AI commentary is available for this view. Rule-based findings remain available; use Save & Analyze Financials to request fresh commentary when configured.')
+        st.info('No successful AI commentary is available. Rule-based findings remain available; use Save & Analyze Financials to request fresh commentary when configured.')
 
-    sections = split_commentary(narrative)
-    tabs = st.tabs(['Financial findings', 'AI executive commentary', 'Risk & reconciliation'])
-    with tabs[0]:
-        with st.container(border=True):
-            st.markdown('**Calculated and rule-based evidence**')
-            if not results.get('available'):
-                st.info('No financial statement inputs are available for this assessment.')
-            else:
-                for item in rules:
-                    st.markdown('- ' + safe_markdown(item))
-                st.caption(f'Reporting basis: {unit}. Findings do not establish causes or verified industry benchmarks.')
-    with tabs[1]:
-        if sections:
-            for heading, body in sections:
+    main, support = st.columns([2, 1], gap='medium')
+    with main:
+        # Put the executive narrative first only when one exists; retain the same three views.
+        labels = ['AI executive commentary', 'Financial findings', 'Risk & reconciliation'] if sections else ['Financial findings', 'AI executive commentary', 'Risk & reconciliation']
+        tab_map = dict(zip(labels, st.tabs(labels)))
+        with tab_map['AI executive commentary']:
+            if not sections:
+                st.caption('No saved AI narrative to display.')
+            for idx, (heading, body) in enumerate(sections, 1):
                 with st.container(border=True):
+                    st.caption(f'ADVISORY SECTION {idx:02d} · AI-GENERATED')
                     st.subheader(heading)
                     st.markdown(safe_markdown(body), unsafe_allow_html=False)
-        else:
-            st.caption('No saved AI narrative to display.')
-    with tabs[2]:
-        if not alerts:
-            st.caption('No configured alert was triggered. This does not establish absence of risk.' if results.get('available') else 'Risk assessment unavailable without financial inputs.')
-        for level, message in alerts:
-            text = f'{level}: {message}'
-            if level in ('CRITICAL','HIGH'):
-                st.error(text)
-            elif level in ('MEDIUM','REVIEW'):
-                st.warning(text)
+        with tab_map['Financial findings']:
+            with st.container(border=True):
+                st.subheader('Calculated and rule-based evidence')
+                if not available:
+                    st.info('No financial statement inputs are available for this assessment.')
+                elif not rules:
+                    st.caption('No configured finding was produced for the available indicators.')
+                else:
+                    for item in rules:
+                        st.markdown('- ' + safe_markdown(item), unsafe_allow_html=False)
+                st.caption(f'Reporting basis: {unit}. Findings do not establish causes or verified industry benchmarks.')
+        with tab_map['Risk & reconciliation']:
+            with st.container(border=True):
+                st.subheader('Risk and reconciliation register')
+                if not alerts:
+                    st.caption('No configured alert was triggered. This does not establish absence of risk.' if available else 'Risk assessment unavailable without financial inputs.')
+                for level, message in alerts:
+                    _risk_row(level, message)
+                if missing:
+                    st.markdown('**Information not supplied**')
+                    for field in missing:
+                        st.text(str(field))
+    with support:
+        with st.container(border=True):
+            st.subheader('Financial evidence')
+            # Display actual ratios, not interpretations or hardcoded thresholds.
+            for label, key, formatter in (
+                ('Revenue growth (latest)', 'rev_growth_y2', pct),
+                ('EBITDA margin', 'ebitda_margin', pct),
+                ('Net profit margin', 'net_margin', pct),
+                ('Current ratio', 'current_ratio', multiple),
+            ):
+                st.markdown(f'**{label}:** {formatter(results.get(key))}')
+            st.caption(f'Reporting basis: {unit}')
+            if quality:
+                st.caption('Ratios affected by data-quality warnings remain provisional.')
+        with st.container(border=True):
+            st.subheader('Priority alerts')
+            if alerts:
+                for level, message in alerts[:3]:
+                    _risk_row(level, message)
+                if len(alerts) > 3:
+                    st.caption(f'{len(alerts)-3} additional alert(s) in Risk & reconciliation.')
             else:
-                st.info(text)
-        missing = results.get('missing_fields') or []
-        if missing:
-            st.caption('Information not supplied: ' + '; '.join(map(str,missing)))
+                st.caption('No configured alert triggered; not a clean bill of health.' if available else 'Financial assessment unavailable.')
+        with st.container(border=True):
+            st.subheader('Management follow-up')
+            if quality:
+                st.markdown('1. Reconcile flagged financial inputs to source statements.')
+                st.markdown('2. Regenerate analysis once corrected.')
+            else:
+                st.markdown('1. Validate the evidence and investigate drivers.')
+                st.markdown('2. Agree accountable owners, measures and review dates.')
+            st.caption('Suggested workflow, not an approved management action plan.')
     st.caption('Advisory outputs support management judgement; they are not an audit or a verified diagnosis of root causes.')
 
 

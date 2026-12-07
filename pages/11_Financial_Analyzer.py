@@ -1,4 +1,4 @@
-# pages/11_Financial_Analyzer.py — Financial Analyzer (Executive Reporting V2.1)
+# pages/11_Financial_Analyzer.py — Financial Analyzer V2.2.4
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import hashlib
 import math
 import os
 
-import matplotlib.pyplot as plt
 import streamlit as st
 
 from core.excel_parser import parse_financial_excel
@@ -24,14 +23,7 @@ from db.repository import (
 from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
 from components.sidebar import render_sidebar
 from components.styling import apply_talentiq_sidebar_style
-from components.finance_charts import (
-    plot_cashflow,
-    plot_current_ratio,
-    plot_debt_ratio,
-    plot_ebitda_margin,
-    plot_profit,
-    plot_revenue,
-)
+
 
 st.set_page_config(page_title="Financial Analyzer", layout="wide")
 
@@ -71,8 +63,10 @@ saved_kpis = get_kpi_inputs(review_id) or {}
 
 apply_talentiq_sidebar_style()
 render_sidebar()
-st.title("📊 Financial Analyzer — Three-Year Financial Intelligence")
+st.title("Financial Intelligence Workspace")
+st.caption("STRATIQ / PERFORMANCE INTELLIGENCE / Financial Analyzer")
 st.caption(f"Active assessment: Review #{review_id}")
+st.page_link("pages/1_Home.py", label="Change active company review on Home")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATE_PATH = os.path.join(BASE_DIR, "data", "templates", "financial_template.xlsx")
@@ -158,9 +152,73 @@ def _merge_financial_inputs(existing, entered):
     return merged
 
 
-def _render_chart(fig):
-    st.pyplot(fig, clear_figure=True)
-    plt.close(fig)
+# Presentation-only chart helpers. All financial ratios come from the engine.
+_PERIODS = ["Y-2", "Y-1", "Current year"]
+_PALETTE = ["#087F79", "#345B88", "#B7791F", "#64748B", "#7848A8"]
+
+
+def _trend_rows(series):
+    rows = []
+    for name, values in series.items():
+        if not isinstance(values, (list, tuple)):
+            continue
+        for i, v in enumerate(values[:3]):
+            rows.append({"Period": _PERIODS[i], "Measure": name, "Value": _as_number(v)})
+    return rows
+
+
+def _trend_chart(series, unit, fmt=",.2f"):
+    rows = _trend_rows(series)
+    if not any(r["Value"] is not None for r in rows):
+        st.caption("Not available — no values supplied for this chart.")
+        return
+    names = list(series)
+    # Nulls are retained. Lines are drawn only for fully supplied series;
+    # partial series are shown as individual points, not fabricated trends.
+    complete = [name for name in names if len([r for r in rows if r["Measure"] == name and r["Value"] is not None]) == 3]
+    encoding = {
+        "x": {"field": "Period", "type": "ordinal", "sort": _PERIODS, "title": None, "axis": {"labelAngle": 0}},
+        "y": {"field": "Value", "type": "quantitative", "title": unit, "scale": {"zero": True}, "axis": {"format": fmt}},
+        "color": {"field": "Measure", "type": "nominal", "scale": {"domain": names, "range": _PALETTE[:len(names)]}, "legend": {"title": None, "orient": "bottom"}},
+        "tooltip": [{"field": "Period", "type": "ordinal"}, {"field": "Measure", "type": "nominal"}, {"field": "Value", "type": "quantitative", "format": fmt, "title": unit}],
+    }
+    layers = []
+    if complete:
+        layers.append({"transform": [{"filter": {"field": "Measure", "oneOf": complete}}], "mark": {"type": "line", "strokeWidth": 3}})
+    layers.append({"mark": {"type": "point", "filled": True, "size": 85}})
+    st.vega_lite_chart(spec={"data": {"values": rows}, "height": 245, "encoding": encoding, "layer": layers}, use_container_width=True)
+    if len(complete) < len(names):
+        st.caption("Incomplete series are shown as points only. Missing periods are not replaced with zero.")
+
+
+def _comparison_chart(values, unit, fmt=",.2f"):
+    rows = [{"Measure": k, "Value": _as_number(v)} for k, v in values.items()]
+    available = [r for r in rows if r["Value"] is not None]
+    if not available:
+        st.caption("Not available — no values supplied for this chart.")
+        return
+    names = list(values)
+    st.vega_lite_chart(spec={
+        "data": {"values": available}, "height": 220,
+        "mark": {"type": "bar", "cornerRadiusEnd": 4},
+        "encoding": {
+            "y": {"field": "Measure", "type": "nominal", "sort": names, "title": None, "axis": {"labelLimit": 180}},
+            "x": {"field": "Value", "type": "quantitative", "title": unit, "scale": {"zero": True}, "axis": {"format": fmt}},
+            "color": {"field": "Measure", "type": "nominal", "scale": {"domain": names, "range": _PALETTE[:len(names)]}, "legend": None},
+            "tooltip": [{"field": "Measure", "type": "nominal"}, {"field": "Value", "type": "quantitative", "format": fmt, "title": unit}],
+        },
+    }, use_container_width=True)
+    missing = [r["Measure"] for r in rows if r["Value"] is None]
+    if missing:
+        st.caption("Not supplied: " + ", ".join(missing))
+
+
+def _reporting_unit(payload):
+    currency = payload.get("currency_code") or "Not specified"
+    scale = payload.get("amount_scale") or "Not specified"
+    if "Not specified" in (currency, scale):
+        return "Source units (basis incomplete)"
+    return f"{currency} ({scale})"
 
 
 # Excel template download.
@@ -178,7 +236,8 @@ else:
 
 # Excel upload. Manual KPIs are sourced from the saved assessment, never reset
 # to zero by an Excel import.
-st.subheader("📤 Upload Completed Template")
+st.subheader("Upload Completed Template")
+st.caption("Uploading saves the imported statement values. To save subsequent edits and refresh indicators, use Save & Analyze Financials below.")
 uploaded = st.file_uploader("Upload Excel File", type=["xlsx"], key=f"financial_upload_{review_id}")
 # Process each selected workbook once, rather than reimporting it on every
 # widget interaction. Clearing the uploader permits an intentional reimport.
@@ -260,6 +319,7 @@ with basis_col2:
         "Amount scale", scale_options, key=basis_keys["amount_scale"],
         help="Select whether the figures are units, thousands, millions or billions. The report will disclose this basis.",
     )
+st.caption("This button saves currency and amount scale only, not edited financial figures.")
 if st.button("Save Reporting Basis", key=f"save_reporting_basis_{review_id}"):
     try:
         financial_raw = _save_reporting_basis(review_id, currency_code, amount_scale)
@@ -359,7 +419,9 @@ if st.button("💾 Save Manual KPI Values", key=f"save_manual_kpis_{review_id}")
         st.warning("No manual KPI values were supplied. Nothing was changed.")
 
 st.divider()
-if st.button("📈 Analyze Financials", key=f"analyze_financials_{review_id}"):
+st.subheader("Save and analyze statement data")
+st.caption("This action saves edited financial figures and reporting basis, recalculates available ratios, updates eligible financial KPIs and requests AI commentary when configured. Manual KPI values are saved separately.")
+if st.button("Save & Analyze Financials", key=f"analyze_financials_{review_id}"):
     entered = {
         "rev": [rev_y2, rev_y1, rev_y],
         "ebitda": [ebitda_y2, ebitda_y1, ebitda_y],
@@ -420,7 +482,8 @@ if st.button("📈 Analyze Financials", key=f"analyze_financials_{review_id}"):
 results = st.session_state.get("finance_results")
 analysis_data = st.session_state.get("finance_data") or st.session_state.get("fin_excel") or {}
 if results:
-    st.subheader("📌 Calculated Financial Indicators")
+    st.subheader("Financial performance indicators")
+    st.caption("Results of the last completed analysis in this session. Save & Analyze Financials to refresh after editing statement inputs.")
     metrics = results.get("metrics") or results
     display_metrics = [
         ("Revenue growth — earlier period", "rev_growth_y1", "percent"),
@@ -432,7 +495,7 @@ if results:
         ("Return on equity", "roe", "percent"),
         ("Current ratio", "current_ratio", "multiple"),
         ("Debt-to-assets ratio", "debt_ratio", "percent"),
-        ("Free cash flow (source units)", "free_cash_flow", "number"),
+        (f"Free cash flow — {_reporting_unit(analysis_data)}", "free_cash_flow", "number"),
     ]
     metric_columns = st.columns(3)
     for index, (label, key, kind) in enumerate(display_metrics):
@@ -457,29 +520,33 @@ if results:
     if missing_fields:
         st.caption("Information not supplied: " + "; ".join(missing_fields))
 
-    st.subheader("📊 Financial Trend Charts")
-    rev = analysis_data.get("rev") or []
-    ebitda = analysis_data.get("ebitda") or []
-    profit = analysis_data.get("profit") or []
-    chart_columns = st.columns(2)
-    if len(rev) >= 3 and all(value is not None for value in rev[:3]):
-        with chart_columns[0]:
-            _render_chart(plot_revenue(rev[:3]))
-    if len(profit) >= 3 and all(value is not None for value in profit[:3]):
-        with chart_columns[1]:
-            _render_chart(plot_profit(profit[:3]))
-    if len(rev) >= 3 and len(ebitda) >= 3 and all(value is not None for value in rev[:3] + ebitda[:3]) and all(value != 0 for value in rev[:3]):
-        with chart_columns[0]:
-            _render_chart(plot_ebitda_margin(rev[:3], ebitda[:3]))
-    if analysis_data.get("assets") not in (None, 0) and analysis_data.get("debt") is not None:
-        with chart_columns[1]:
-            _render_chart(plot_debt_ratio(analysis_data["debt"], analysis_data["assets"]))
-    if analysis_data.get("current_assets") is not None and analysis_data.get("current_liabilities") not in (None, 0):
-        with chart_columns[0]:
-            _render_chart(plot_current_ratio(analysis_data["current_assets"], analysis_data["current_liabilities"]))
-    if analysis_data.get("ocf") is not None and analysis_data.get("capex") is not None:
-        with chart_columns[1]:
-            _render_chart(plot_cashflow(analysis_data["ocf"], analysis_data["capex"]))
+    st.subheader("Interactive financial intelligence")
+    unit = _reporting_unit(analysis_data)
+    st.caption(f"Reporting basis: {unit}. Hover over chart marks to inspect values. Periods follow the source statement order.")
+    if warnings:
+        st.warning("Financial data require reconciliation. Interpret profitability and other affected indicators as provisional until verified against source statements.")
+    with st.container(border=True):
+        st.markdown("**Revenue and profitability trends**")
+        _trend_chart({"Revenue": analysis_data.get("rev"), "EBITDA": analysis_data.get("ebitda"), "Net profit": analysis_data.get("profit")}, unit)
+    left, right = st.columns(2)
+    with left:
+        with st.container(border=True):
+            st.markdown("**Profitability margins**")
+            _trend_chart({"EBITDA margin": metrics.get("ebitda_margin_series"), "Net profit margin": metrics.get("net_margin_series")}, "Margin", ".2%")
+    with right:
+        with st.container(border=True):
+            st.markdown("**Revenue growth by period**")
+            _trend_chart({"Revenue growth (YoY)": [None, metrics.get("rev_growth_y1"), metrics.get("rev_growth_y2")]}, "Growth", ".2%")
+    left, right = st.columns(2)
+    with left:
+        with st.container(border=True):
+            st.markdown("**Cash flow and capital expenditure**")
+            _comparison_chart({"Operating cash flow": analysis_data.get("ocf"), "CAPEX": analysis_data.get("capex"), "Free cash flow": metrics.get("free_cash_flow")}, unit)
+    with right:
+        with st.container(border=True):
+            st.markdown("**Balance sheet and liquidity**")
+            _comparison_chart({"Total assets": analysis_data.get("assets"), "Equity": analysis_data.get("equity"), "Total debt": analysis_data.get("debt"), "Current assets": analysis_data.get("current_assets"), "Current liabilities": analysis_data.get("current_liabilities")}, unit)
+            st.caption("Selected balances are not additive. Current ratio and debt-to-assets are shown in the indicators above.")
 
     st.subheader("🤖 Financial Advisor")
     ai_status = st.session_state.get("finance_ai_status", "not_run")

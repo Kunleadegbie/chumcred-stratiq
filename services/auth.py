@@ -2,9 +2,10 @@
 import os
 import hashlib
 import hmac
+import secrets
 import streamlit as st
 
-from db.repository import get_user_by_email
+from db.repository import get_user_by_email, get_conn
 
 
 def get_auth_secret(name: str, default: str) -> str:
@@ -24,22 +25,46 @@ def get_auth_secret(name: str, default: str) -> str:
         return default
 
 
-def hash_password(password: str) -> str:
+def _legacy_hash(password):
     salt = get_auth_secret("AUTH_SALT", "change_me_salt")
     pepper = get_auth_secret("AUTH_PEPPER", "change_me_pepper")
+    return hashlib.sha256((password + salt + pepper).encode("utf-8")).hexdigest()
 
-    return hashlib.sha256(
-        (password + salt + pepper).encode("utf-8")
-    ).hexdigest()
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    iterations = 600_000
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return f"pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}"
 
 
 def check_password(password: str, password_hash: str) -> bool:
-    calculated_hash = hash_password(password)
+    if not isinstance(password_hash,str) or len(password)>256:
+        return False
+    if password_hash.startswith("pbkdf2_sha256$"):
+        try:
+            _, rounds, salt, expected = password_hash.split("$")
+            count = int(rounds)
+            if count != 600_000 or len(salt)!=32 or len(expected)!=64:
+                return False
+            calculated=hashlib.pbkdf2_hmac("sha256",password.encode("utf-8"),bytes.fromhex(salt),count)
+            return hmac.compare_digest(calculated,bytes.fromhex(expected))
+        except (ValueError,TypeError):
+            return False
+    return hmac.compare_digest(_legacy_hash(password),password_hash)
 
-    return hmac.compare_digest(
-        calculated_hash,
-        password_hash or ""
-    )
+
+def _upgrade_password(user_id,password,old):
+    if old.startswith("pbkdf2_sha256$"):
+        return True
+    new=hash_password(password)
+    conn=get_conn()
+    try:
+        result=conn.execute("UPDATE users SET password_hash=? WHERE id=? AND password_hash=? AND is_active=1",(new,user_id,old))
+        conn.commit()
+        return result.rowcount==1
+    finally:
+        conn.close()
 
 
 def authenticate(email: str, password: str):
@@ -62,10 +87,11 @@ def authenticate(email: str, password: str):
 
     role_norm = (role or "").strip().lower()
 
-    # Allow Admin/CEO login even if inactive.
-    if role_norm not in ("admin", "ceo"):
-        if int(active or 0) != 1:
-            return "PENDING"
+    if int(active or 0) != 1 or role_norm not in ("admin", "ceo", "analyst"):
+        return "PENDING"
+
+    if not _upgrade_password(user_id, password, pw_hash):
+        return None
 
     return {
         "id": user_id,

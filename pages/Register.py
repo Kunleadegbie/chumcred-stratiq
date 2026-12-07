@@ -65,6 +65,10 @@ if submit:
         st.stop()
 
 
+    if len(password) < 12 or len(password) > 256:
+        st.error("Use a password of 12 to 256 characters.")
+        st.stop()
+
     if password != confirm:
 
         st.error("Passwords do not match.")

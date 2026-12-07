@@ -515,7 +515,7 @@ def _build_risk_register(kpi_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, s
             "owner": owner,
         })
 
-    return risks
+    return sorted(risks, key=lambda r: {"Critical":0,"High":1,"Medium":2,"Monitor":3}.get(r["severity"],4))
 
 
 def _build_recommendations(kpi_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
@@ -862,7 +862,7 @@ def _styles(brand_mode: str) -> Dict[str, ParagraphStyle]:
         ),
         "body": ParagraphStyle(
             "StratIQBody", parent=base["BodyText"], fontName="Helvetica",
-            fontSize=9.7, leading=14, textColor=DARK_TEXT, spaceAfter=5,
+            fontSize=9.7, leading=13.2, textColor=DARK_TEXT, spaceAfter=5,
         ),
         "small": ParagraphStyle(
             "StratIQSmall", parent=base["BodyText"], fontName="Helvetica",
@@ -870,7 +870,7 @@ def _styles(brand_mode: str) -> Dict[str, ParagraphStyle]:
         ),
         "bullet": ParagraphStyle(
             "StratIQBullet", parent=base["BodyText"], fontName="Helvetica",
-            fontSize=9.2, leading=13.3, leftIndent=10, firstLineIndent=-8,
+            fontSize=9.2, leading=12.6, leftIndent=10, firstLineIndent=-8,
             textColor=DARK_TEXT, spaceAfter=4,
         ),
         "table": ParagraphStyle(
@@ -928,8 +928,8 @@ def _table(
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LEFTPADDING", (0, 0), (-1, -1), 5),
         ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-        ("TOPPADDING", (0, 0), (-1, -1), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 4),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]))
     # Severity/assessment cells: retain labels as well as accessible colour cues.
     palette = {"Critical weakness": "#FBE7E7", "Critical": "#FBE7E7", "High": "#FBE7E7",
@@ -1054,17 +1054,44 @@ def _financial_chart(financial: Dict[str, Any]) -> Optional[io.BytesIO]:
     return output
 
 
+def _financial_detail_chart(financial):
+    data = financial.get("data") or {}; m = financial.get("metrics") or {}
+    labels = ["Y-2", "Y-1", "Current"]
+    fig, axes = plt.subplots(1, 3, figsize=(10.0, 3.3))
+    currency, scale = financial.get("currency_code"), financial.get("amount_scale")
+    basis = f"{currency} {scale}" if currency not in (None,"Not specified","Other") and scale not in (None,"Not specified") else "Source units"
+    ax=axes[0]
+    for key,label,color in [("ebitda_margin_series","EBITDA margin","#087F79"),("net_margin_series","Net margin","#B7791F")]:
+        vals=m.get(key) or []
+        if len(vals)==3 and any(v is not None for v in vals):
+            ax.plot(labels,[100*v if v is not None else float('nan') for v in vals],marker='o',label=label,color=color)
+    ax.set_title('Profitability margins',fontsize=10); ax.set_ylabel('%')
+    if ax.lines: ax.legend(fontsize=7,frameon=False)
+    else: ax.text(.5,.5,'Not available',ha='center',transform=ax.transAxes)
+    for ax,title,items in [(axes[1],'Cash flow',[('Operating cash',data.get('ocf')),('CAPEX',data.get('capex')),('Free cash',m.get('free_cash_flow'))]),(axes[2],'Selected balances',[('Assets',data.get('assets')),('Equity',data.get('equity')),('Debt',data.get('debt')),('Current assets',data.get('current_assets')),('Current liabilities',data.get('current_liabilities'))])]:
+        pairs=[(k,_to_float(v)) for k,v in items if _to_float(v) is not None]
+        if pairs:
+            ax.barh([k for k,v in pairs],[v for k,v in pairs],color='#31577E'); ax.invert_yaxis()
+        else: ax.text(.5,.5,'Not available',ha='center',transform=ax.transAxes)
+        ax.set_title(title,fontsize=10); ax.set_xlabel(basis,fontsize=7)
+    for ax in axes:
+        ax.tick_params(labelsize=7); ax.grid(axis='x',alpha=.15)
+        for spine in ('top','right'): ax.spines[spine].set_visible(False)
+    fig.tight_layout(pad=1.2); out=io.BytesIO(); fig.savefig(out,format='png',dpi=180); plt.close(fig); out.seek(0); return out
+
+
 def _add_section(story: List[Any], title: str, styles: Dict[str, ParagraphStyle]) -> None:
     story.append(Paragraph(_paragraph_text(title), styles["h1"]))
-    story.append(Spacer(1, 0.08 * cm))
 
 
 def _build_roadmap(recommendations: Sequence[Dict[str, str]]) -> List[Dict[str, str]]:
-    critical = [item for item in recommendations if item.get("priority") in ("Critical", "High")]
-    moderate = [item for item in recommendations if item.get("priority") in ("Medium", "Monitor")]
+    critical = [item for item in recommendations if item.get("timeline") == "Days 0-30"]
+    moderate = [item for item in recommendations if item.get("timeline") == "Days 31-60"]
+    later = [item for item in recommendations if item.get("timeline") == "Days 61-90"]
+    later_focus = "; ".join(item.get("area", "") for item in later) or "Reassess and sustain validated improvements."
 
-    immediate_focus = "; ".join(item.get("area", "") for item in critical[:4]) or "Validate the KPI baseline, confirm data completeness and assign executive owners."
-    implementation_focus = "; ".join(item.get("area", "") for item in moderate[:4]) or "Implement agreed corrective actions and establish monthly performance tracking."
+    immediate_focus = "; ".join(item.get("area", "") for item in critical) or "Validate the KPI baseline, confirm data completeness and assign executive owners."
+    implementation_focus = "; ".join(item.get("area", "") for item in moderate) or "Implement agreed corrective actions and establish monthly performance tracking."
 
     return [
         {
@@ -1081,7 +1108,7 @@ def _build_roadmap(recommendations: Sequence[Dict[str, str]]) -> List[Dict[str, 
         },
         {
             "period": "Days 61-90 | Measure and institutionalise",
-            "activities": "Reassess affected KPIs using the same definitions; compare results with the validated baseline; confirm which interventions worked; revise or close actions; and present outcomes to management.",
+            "activities": f"Reassess affected KPIs using the same definitions; compare results with the validated baseline; confirm which interventions worked; revise or close actions; and present outcomes to management. Focus areas: {later_focus}",
             "owner": "Executive Management and KPI owners",
             "evidence_of_completion": "Updated KPI scores, documented outcome review, closed or re-baselined actions and next-quarter priorities.",
         },
@@ -1162,8 +1189,11 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     story: List[Any] = []
 
     # Cover and live table of contents.
-    story.append(Spacer(1, 1.8 * cm))
-    story.append(_p("CHUMCRED  /  STRATIQ INTELLIGENCE", styles["h2"]))
+    story.append(Spacer(1, 1.2 * cm))
+    cover_label = ParagraphStyle("CoverLabel", parent=styles["h2"], textColor=colors.white, fontSize=11)
+    cover_banner = Table([[_p("CHUMCRED  /  STRATIQ INTELLIGENCE", cover_label)]], colWidths=[17.6*cm], hAlign="LEFT")
+    cover_banner.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),BRAND_DARK),("LINEBELOW",(0,0),(-1,-1),3,BRAND_GREEN),("LEFTPADDING",(0,0),(-1,-1),12),("TOPPADDING",(0,0),(-1,-1),13),("BOTTOMPADDING",(0,0),(-1,-1),13)]))
+    story.append(cover_banner)
     story.append(Spacer(1, .8 * cm))
     story.append(Paragraph("Executive Business<br/>Diagnostic &amp;<br/>Advisory Report", styles["title"]))
     story.append(Spacer(1, .8 * cm))
@@ -1228,6 +1258,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             ))
 
     # 3. Business health and pillar performance
+    pillar_start = len(story)
     _add_section(story, "2. Business Health and Pillar Performance", styles)
     story.append(_p(
         "Pillar averages are the arithmetic mean of the valid scored KPIs assigned to each pillar. "
@@ -1267,6 +1298,8 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             styles,
             font_size=7.0,
         ))
+        if len(pillar_rows) <= 8:
+            story[pillar_start:] = [KeepTogether(story[pillar_start:])]
         story.append(Spacer(1, 0.35 * cm))
         chart = _pillar_chart(context.get("assessed_pillar_averages") or {})
         if chart:
@@ -1314,6 +1347,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             ))
 
     # 4. KPI scorecard
+    kpi_start = len(story)
     _add_section(story, "3. Detailed KPI Performance Scorecard", styles)
     story.append(_p(
         "This scorecard connects each recorded KPI result to its pillar, underlying input value where supplied, "
@@ -1340,6 +1374,8 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             font_size=6.9,
         ))
         story.append(Spacer(1, 0.3 * cm))
+        if len(kpi_table_rows) <= 8:
+            story[kpi_start:] = [KeepTogether(story[kpi_start:])]
         for row in sorted(kpi_rows, key=lambda item: (_to_float(item.get("score")) if _to_float(item.get("score")) is not None else 99)):
             band, interpretation = _score_band(row.get("score"))
             story.append(Paragraph(_paragraph_text(f"{row['name']} - {band}"), styles["h2"]))
@@ -1370,6 +1406,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         currency_code = financial.get("currency_code") or "Not specified"
         amount_scale = financial.get("amount_scale") or "Not specified"
         basis_text = f"Currency: {currency_code}; amount scale: {amount_scale}."
+        unit = f"{currency_code} {amount_scale}" if currency_code not in ("Not specified", "Other") and amount_scale != "Not specified" else "source units"
         story.append(_p(basis_text, styles["small"]))
         if financial.get("warnings"):
             story.append(_notice("Reconciliation required", "The supplied financial values have unresolved validation warnings. Treat profitability, returns and the financial component of the business health assessment as provisional pending source reconciliation.", styles))
@@ -1383,7 +1420,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
                     _fmt_money(profit[index], currency_code=currency_code),
                 ])
             story.append(_table(
-                ["Period", "Revenue", "EBITDA", "Net profit"],
+                ["Period", f"Revenue ({unit})", f"EBITDA ({unit})", f"Net profit ({unit})"],
                 financial_rows,
                 [3.0 * cm, 5.0 * cm, 5.0 * cm, 5.0 * cm],
                 styles,
@@ -1405,7 +1442,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             ("roe", "Return on equity", "percent"),
             ("current_ratio", "Current ratio", "multiple"),
             ("debt_ratio", "Debt-to-assets ratio", "percent"),
-            ("free_cash_flow", "Free cash flow", "money"),
+            ("free_cash_flow", f"Free cash flow ({unit})", "money"),
         ]
         for key, label, kind in metric_labels:
             value = metrics.get(key)
@@ -1423,6 +1460,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             story.append(_table(["Indicator", "Calculated result"], ratio_rows, [10.5 * cm, 7.5 * cm], styles))
         else:
             story.append(_p("Financial statement data was present, but the supplied fields were insufficient to calculate the full three-year ratio set.", styles["body"]))
+        story.append(KeepTogether([_p("Profitability, cash flow and balance sheet profile", styles["h2"]), Image(_financial_detail_chart(financial), width=17.5*cm, height=5.8*cm, kind="proportional"), _p("Selected balances are not additive. Amounts follow the supplied reporting basis.", styles["small"])]))
         observations = financial.get("observations") or []
         if observations:
             story.append(Paragraph("Financial interpretation and management implications", styles["h2"]))
@@ -1490,7 +1528,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
                 _fmt_num(item.get("your_score"), 2),
                 _fmt_num(item.get("industry_median"), 2),
                 _fmt_num(item.get("gap"), 2),
-                item.get("status", ""),
+                str(item.get("status", "")).replace("Median", "Reference"),
             ])
         story.append(_table(
             ["Measure", "Review score", "Configured reference", "Gap", "Position"],
@@ -1500,7 +1538,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         ))
         story.append(Spacer(1, 0.25 * cm))
         story.append(_p(
-            "Important benchmark limitation: the current application contains configured reference medians for selected industries. "
+            "Important benchmark limitation: the current application contains configured reference scores for selected industries. "
             "The source, sample size, observation period and geographic coverage of these reference values have not been independently documented in this report. "
             "They are therefore presented as indicative internal reference points, not verified peer-group or market benchmarks. "
             "Management should validate benchmark provenance before using them for external comparisons or board commitments.",
@@ -1564,6 +1602,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     # Continue with the root-cause agenda on the same page where space permits.
 
     # 9. Root-cause investigation agenda
+    investigation_start = len(story)
     _add_section(story, "8. Root-Cause Investigation Agenda", styles)
     story.append(_p(
         "The assessment identifies where performance is weak; it does not establish why. The questions and evidence below are a structured investigation agenda. "
@@ -1589,6 +1628,9 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         ))
     else:
         story.append(_p("No KPI at or below 3.0/5.0 requires a dedicated root-cause investigation based on the saved scores.", styles["body"]))
+
+    if 0 < len(investigation_rows) <= 4:
+        story[investigation_start:] = [KeepTogether(story[investigation_start:])]
 
     # 10. Strategic recommendations
     _add_section(story, "9. Strategic Recommendations and Management Priorities", styles)
@@ -1617,6 +1659,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         story.append(_p("No specific recommendation could be generated because no scored KPI results were available.", styles["body"]))
 
     # 11. 30-60-90 roadmap
+    roadmap_start = len(story)
     _add_section(story, "10. 30-60-90 Day Management Implementation Roadmap", styles)
     roadmap_rows = []
     for item in _build_roadmap(recommendations):
@@ -1626,12 +1669,16 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             item["owner"],
             item["evidence_of_completion"],
         ])
-    for period, activities, owner, evidence in roadmap_rows:
-        story.append(KeepTogether([
+    for index, (period, activities, owner, evidence) in enumerate(roadmap_rows):
+        block = [
             _p(period, styles["h2"]), _p(activities, styles["body"]),
             _p(f"Proposed owner: {owner}", styles["small"]),
             _notice("Evidence of completion", evidence, styles, warning=False),
-        ]))
+        ]
+        if index == 0:
+            story[roadmap_start:] = [KeepTogether(story[roadmap_start:] + block)]
+        else:
+            story.append(KeepTogether(block))
     story.append(Spacer(1, 0.3 * cm))
     story.append(_p(
         "The roadmap is a proposed management sequence, not a statement that the actions have already been approved or completed. "
@@ -1689,6 +1736,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         "The next assessment should use the same KPI definitions and source-data standards so that movement in the BHI and pillar scores is comparable.",
         styles["body"],
     ))
+    decision_start = len(story)
     story.append(Paragraph("Management decisions requested", styles["h2"]))
     decisions = [
         "Confirm an executive sponsor and accountable functional owner for every critical or high-priority KPI.",
@@ -1698,6 +1746,8 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     ]
     for decision in decisions:
         story.append(_bullet(decision, styles))
+
+    story[decision_start:] = [KeepTogether(story[decision_start:])]
 
     def page_callback(canvas, doc_):
         _draw_header_footer(canvas, doc_, brand_mode, "EXECUTIVE BUSINESS DIAGNOSTIC REPORT")

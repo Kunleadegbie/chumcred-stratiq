@@ -1,4 +1,5 @@
 import math
+from core.commercial_controls import assert_review
 import streamlit as st
 
 from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
@@ -54,6 +55,7 @@ selected = st.selectbox(
     key="selected_review_label",
 )
 review_id = int(review_map[selected])
+assert_review(user["id"], review_id, {"Admin", "Analyst"})
 st.session_state["active_review"] = review_id
 
 kpis = load_kpis()

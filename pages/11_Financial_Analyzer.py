@@ -7,6 +7,7 @@ import math
 import os
 
 import streamlit as st
+from core.commercial_controls import check_advisor, assert_review
 
 from core.excel_parser import parse_financial_excel
 from core.financial_engine import analyze_financials, derive_financial_kpis
@@ -47,6 +48,7 @@ if "active_review" not in st.session_state:
     st.stop()
 
 review_id = int(st.session_state["active_review"])
+assert_review(user["id"], review_id)
 
 # Match the executive workspace's owner-scoped access for non-admin accounts.
 if role != "Admin":
@@ -467,7 +469,7 @@ if st.button("Save & Analyze Financials", key=f"analyze_financials_{review_id}")
         # People values are never passed to save_financial_kpis.
         save_financial_kpis(review_id, kpi_payload)
 
-    advisor = generate_finance_insights(results, allow_ai=income_complete)
+    advisor = generate_finance_insights(results, allow_ai=income_complete and check_advisor(user["id"]))
     alerts = generate_finance_alerts(results)
     save_ai_report(
         review_id,

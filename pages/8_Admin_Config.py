@@ -4,6 +4,7 @@
 # ==================================================
 
 import streamlit as st
+from core.commercial_controls import active_account
 import json
 from pathlib import Path
 
@@ -242,6 +243,9 @@ else:
 
             if st.button("Update", key=f"btn_{u['id']}"):
 
+                if active_account(user["id"])["role"] != "Admin" or int(u["id"]) == int(user["id"]):
+                    st.error("Administrators cannot change their own role here.")
+                    st.stop()
                 update_user_role(u["id"], new_role)
 
                 # Auto-activate if approved
@@ -289,6 +293,9 @@ else:
 
             if st.button("Approve", key=f"approve_{u['id']}"):
 
+                if active_account(user["id"])["role"] != "Admin":
+                    st.error("Access denied.")
+                    st.stop()
                 update_user_role(u["id"], assign_role)
                 activate_user(u["id"])
 

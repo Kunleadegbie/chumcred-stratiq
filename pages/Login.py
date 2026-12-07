@@ -30,6 +30,7 @@ if st.button("Sign in", type="primary", use_container_width=True):
         st.stop()
 
     # success
+    st.session_state.clear()
     st.session_state["user"] = result
     st.success("✅ Login successful.")
     st.switch_page("pages/1_Home.py")

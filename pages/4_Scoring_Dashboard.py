@@ -1,6 +1,8 @@
 # StratIQ V2.2.5 — KPI performance intelligence (presentation upgrade)
 
 import streamlit as st
+from uuid import uuid4
+from core.commercial_controls import check_export, record_export, assert_review, validate_prepared, AccessDenied
 
 from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
 from components.styling import apply_talentiq_sidebar_style
@@ -14,7 +16,6 @@ from db.repository import (
     get_review_by_id,
     get_kpi_inputs,
     save_scores,
-    increment_exports,
 )
 
 
@@ -124,6 +125,7 @@ active_review = st.session_state.get("active_review")
 default_index = next((i for i, label in enumerate(labels) if review_map[label] == active_review), 0)
 selected = st.selectbox("Select Review", labels, index=default_index, key="scoring_selected_review")
 review_id = review_map[selected]
+assert_review(user["id"], review_id)
 st.session_state["active_review"] = review_id
 
 review = get_review_by_id(review_id)
@@ -181,6 +183,7 @@ st.info(
     "Saving will update only this review's derived score records and BHI summary; it will not change KPI inputs, financial statements, users or subscriptions."
 )
 if st.button("💾 Save Recalculated Scores and BHI", key=f"save_scorecard_{review_id}", disabled=not bool(kpi_scores_map)):
+    assert_review(user["id"], review_id)
     if bhi is not None:
         save_scores(review_id, bhi, pillar_avgs, kpi_scores_map)
     else:
@@ -263,8 +266,13 @@ else:
         if not isinstance(snapshot, dict) or snapshot.get("identity") != identity:
             st.session_state.pop(snapshot_key, None)
             snapshot = None
-        st.caption("Prepare a fresh report from current saved inputs. One successful preparation records one export usage; downloading the prepared copy again does not count another export.")
-        if st.button("Prepare executive PDF", key="prepare_executive_pdf_v228", type="primary"):
+        st.caption("Prepare a fresh report from current saved inputs. One successful preparation records one export usage for CEO accounts; administrator preparations are logged without a quota; downloading the prepared copy again does not count another export.")
+        try:
+            entitlement = check_export(user_id, review_id)
+        except AccessDenied as exc:
+            entitlement = None
+            st.warning(str(exc))
+        if st.button("Prepare executive PDF", key="prepare_executive_pdf_v228", type="primary", disabled=entitlement is None):
             st.session_state.pop(snapshot_key, None)
             snapshot = None
             try:
@@ -272,13 +280,21 @@ else:
                     pdf_bytes = export_report_to_pdf(review_id=review_id, brand_mode="Chumcred")
                     if not isinstance(pdf_bytes, bytes) or not pdf_bytes.startswith(b"%PDF-"):
                         raise ValueError("Invalid PDF output")
-                    increment_exports(user_id=user_id, review_id=review_id, export_type="board_report_pdf")
-                snapshot = {"identity": identity, "pdf": pdf_bytes}
+                    record_export(user_id, review_id, uuid4(), entitlement)
+                snapshot = {"identity": identity, "pdf": pdf_bytes, "entitlement": entitlement}
                 st.session_state[snapshot_key] = snapshot
                 st.success("Executive PDF prepared and export usage recorded.")
+            except AccessDenied as exc:
+                st.error(str(exc))
             except Exception:
                 st.error("The executive report could not be prepared or its usage could not be recorded. Please try again.")
         if snapshot:
+            try:
+                validate_prepared(user_id, review_id, snapshot.get("entitlement"))
+            except AccessDenied as exc:
+                st.session_state.pop(snapshot_key, None)
+                st.warning(str(exc))
+                st.stop()
             st.caption("Prepared snapshot. If saved inputs or commentary change, prepare a new report before using this copy.")
             st.download_button("Download prepared executive PDF", data=snapshot["pdf"],
                 file_name=f"{company}_Executive_Diagnostic_Report.pdf".replace(" ", "_"), mime="application/pdf",

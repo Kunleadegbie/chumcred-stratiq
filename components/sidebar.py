@@ -2,6 +2,7 @@
 from pathlib import Path
 import streamlit as st
 from components.navigation import ROLE_PAGES
+from core.commercial_controls import active_account, AccessDenied
 
 # Presentation-only mapping. ROLE_PAGES remains the source of allowed links.
 NAV_GROUPS = (
@@ -57,10 +58,19 @@ def render_sidebar():
         st.stop()
 
     user = st.session_state["user"]
-    role = user.get("role", "Analyst")
+    try:
+        current = active_account(user.get("id"))
+        if current["role"] != user.get("role"):
+            raise AccessDenied("Role changed")
+    except Exception:
+        st.session_state.clear()
+        st.error("Your account access has changed or could not be verified. Sign in again.")
+        st.switch_page("pages/Login.py")
+        st.stop()
+    role = current["role"]
     name = user.get("full_name", "User")
     email = user.get("email", "")
-    pages = ROLE_PAGES.get(role, ROLE_PAGES["Analyst"])
+    pages = ROLE_PAGES.get(role, [])
     logo_path = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
 
     with st.sidebar:

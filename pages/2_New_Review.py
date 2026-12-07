@@ -4,6 +4,7 @@
 # ==================================================
 
 import streamlit as st
+from core.commercial_controls import create_review_authorized, AccessDenied
 
 from db.repository import create_review
 from core.billing_engine import can_create_review
@@ -136,12 +137,11 @@ if submit:
         st.stop()
 
 
-    review_id = create_review(
-        company_name=company_name.strip(),
-        industry=industry,
-        created_by=user_id
-    )
-
+    try:
+        review_id = create_review_authorized(user_id, company_name.strip(), industry)
+    except AccessDenied as exc:
+        st.error(str(exc))
+        st.stop()
 
     st.success("✅ Review created successfully.")
 

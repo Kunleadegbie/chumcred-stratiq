@@ -6,7 +6,9 @@ import streamlit as st
 import json
 from datetime import date, timedelta
 
-from db.repository import create_subscription
+from uuid import uuid4
+from db.repository import get_all_users
+from core.commercial_controls import approve_subscription, AccessDenied
 from core.billing_engine import get_active_plan
 
 from components.sidebar import render_sidebar
@@ -35,7 +37,7 @@ render_sidebar()
 
 st.title("Plans & Subscription")
 st.caption("STRATIQ / ACCOUNT & ADMINISTRATION / Plan entitlements")
-st.info("Plan selection uses the existing subscription workflow. No online payment is collected on this screen.")
+st.info("Plans are activated only by an administrator after external payment or an authorised commercial exception is verified. No online payment is collected here.")
 
 
 # ==================================================
@@ -85,23 +87,32 @@ for col, (plan, info) in zip(cols, plans.items()):
         st.divider()
 
 
-        if st.button(f"Select {plan} plan"):
+        st.caption("Contact your administrator to request this plan.")
 
-            start = date.today()
-            end = start + timedelta(days=365)
-
-            create_subscription(
-                user_id=user_id,
-                plan=plan,
-                start_date=start,
-                end_date=end,
-                max_reviews=info["max_reviews"],
-                max_exports=info["max_exports"]
-            )
-
-            st.success(f"Subscribed to {plan}!")
-
-            st.rerun()
+if user.get("role") == "Admin":
+    st.divider()
+    st.subheader("Authorise a subscription")
+    candidates = {int(u["id"]): u["email"] for u in get_all_users() if u.get("role") in ("CEO", "Analyst") and u.get("is_active")}
+    if candidates:
+        with st.form("manual_plan_approval"):
+            target = st.selectbox("Account", list(candidates), format_func=candidates.get)
+            selected_plan = st.selectbox("Approved plan", list(plans))
+            reference = st.text_input("Unique verified payment or exception reference", max_chars=200)
+            verified = st.checkbox("I have verified payment or an authorised commercial exception outside StratIQ.")
+            submit = st.form_submit_button("Activate approved plan", type="primary")
+        if submit:
+            if not verified:
+                st.error("External verification is required.")
+            else:
+                try:
+                    approve_subscription(user_id, target, selected_plan, reference, uuid4())
+                    st.success("Subscription activated and approval recorded.")
+                except AccessDenied as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error("Approval failed. No entitlement change was committed.")
+    else:
+        st.info("No eligible active CEO or Analyst accounts.")
 
 # other imports
 from components.footer import render_footer

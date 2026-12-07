@@ -251,6 +251,12 @@ def _hash_password(password: str) -> str:
 def _looks_like_hash(s: str) -> bool:
     if not isinstance(s, str):
         return False
+    if s.startswith("pbkdf2_sha256$"):
+        try:
+            _, rounds, salt, digest = s.split("$")
+            return rounds == "600000" and len(bytes.fromhex(salt)) == 16 and len(bytes.fromhex(digest)) == 32 and len(salt)==32 and len(digest)==64
+        except ValueError:
+            return False
     if len(s) != 64:
         return False
     try:

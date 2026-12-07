@@ -15,6 +15,7 @@ import html
 import io
 import json
 import math
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -28,6 +29,7 @@ from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
+from reportlab.platypus.tableofcontents import TableOfContents
 from reportlab.platypus import (
     Image,
     KeepTogether,
@@ -65,11 +67,11 @@ except Exception:  # pragma: no cover
 # Brand and report constants
 # ---------------------------------------------------------------------------
 
-BRAND_GREEN = colors.HexColor("#0B5E4A")
-BRAND_DARK = colors.HexColor("#173B35")
+BRAND_GREEN = colors.HexColor("#087F79")
+BRAND_DARK = colors.HexColor("#10263D")
 BRAND_GOLD = colors.HexColor("#B99A5B")
 PALE_GREEN = colors.HexColor("#EAF3EF")
-PALE_GREY = colors.HexColor("#F4F6F7")
+PALE_GREY = colors.HexColor("#F4F7FA")
 MID_GREY = colors.HexColor("#667085")
 DARK_TEXT = colors.HexColor("#202A33")
 BORDER = colors.HexColor("#D8DEE3")
@@ -247,6 +249,7 @@ def _normalise_ai_payload(payload: Any) -> Dict[str, Any]:
         "alerts": list(alerts) if isinstance(alerts, (list, tuple)) else [],
         "ai_status": str(payload.get("ai_status") or "legacy_or_unknown"),
         "ai_analysis": payload.get("ai_analysis"),
+        "metrics": payload.get("metrics"),
         "data_quality_warnings": list(warnings) if isinstance(warnings, (list, tuple)) else [],
     }
 
@@ -553,7 +556,7 @@ def _build_recommendations(kpi_rows: Sequence[Dict[str, Any]]) -> List[Dict[str,
         recommendations.append({
             "priority": "Monitor",
             "area": "Performance governance",
-            "evidence": "No KPI scored below 4.0/5.0.",
+            "evidence": "No scored KPI below 4.0/5.0 was identified; missing scores do not establish strong performance.",
             "action": "Maintain monthly KPI review, validate source data and monitor any movement from the current performance baseline.",
             "owner": "Executive Management",
             "timeline": "Days 0-30",
@@ -753,7 +756,7 @@ def build_report_context(review_id: int) -> Dict[str, Any]:
     risks = _build_risk_register(kpi_rows)
     investigations = _build_investigation_agenda(kpi_rows)
     recommendations = _build_recommendations(kpi_rows)
-    benchmarks = _build_benchmark_rows(str(company.get("industry") or ""), assessed_pillar_avgs, bhi)
+    benchmarks = _build_benchmark_rows(str(company.get("industry") or ""), assessed_pillar_avgs, bhi if scorecard["bhi_status"] == "FINAL" else None)
 
     expected_kpis = scorecard["expected_kpi_count"]
     kpi_coverage_pct = scorecard["kpi_coverage_pct"]
@@ -842,24 +845,24 @@ def _styles(brand_mode: str) -> Dict[str, ParagraphStyle]:
     return {
         "title": ParagraphStyle(
             "StratIQTitle", parent=base["Title"], fontName="Helvetica-Bold",
-            fontSize=23, leading=28, alignment=TA_CENTER, textColor=brand,
+            fontSize=29, leading=35, alignment=0, textColor=BRAND_DARK,
             spaceAfter=12,
         ),
         "subtitle": ParagraphStyle(
             "StratIQSubtitle", parent=base["Normal"], fontName="Helvetica",
-            fontSize=11, leading=16, alignment=TA_CENTER, textColor=MID_GREY,
+            fontSize=11, leading=16, alignment=0, textColor=MID_GREY,
         ),
         "h1": ParagraphStyle(
             "StratIQH1", parent=base["Heading1"], fontName="Helvetica-Bold",
-            fontSize=15, leading=19, textColor=brand, spaceBefore=7, spaceAfter=8,
+            fontSize=17, leading=21, textColor=BRAND_DARK, spaceBefore=15, spaceAfter=8, keepWithNext=True,
         ),
         "h2": ParagraphStyle(
             "StratIQH2", parent=base["Heading2"], fontName="Helvetica-Bold",
-            fontSize=11, leading=14, textColor=BRAND_DARK, spaceBefore=5, spaceAfter=5,
+            fontSize=11.5, leading=15, textColor=brand, spaceBefore=9, spaceAfter=5, keepWithNext=True,
         ),
         "body": ParagraphStyle(
             "StratIQBody", parent=base["BodyText"], fontName="Helvetica",
-            fontSize=9.2, leading=13.2, textColor=DARK_TEXT, spaceAfter=5,
+            fontSize=9.7, leading=14, textColor=DARK_TEXT, spaceAfter=5,
         ),
         "small": ParagraphStyle(
             "StratIQSmall", parent=base["BodyText"], fontName="Helvetica",
@@ -867,7 +870,7 @@ def _styles(brand_mode: str) -> Dict[str, ParagraphStyle]:
         ),
         "bullet": ParagraphStyle(
             "StratIQBullet", parent=base["BodyText"], fontName="Helvetica",
-            fontSize=8.8, leading=12.5, leftIndent=10, firstLineIndent=-8,
+            fontSize=9.2, leading=13.3, leftIndent=10, firstLineIndent=-8,
             textColor=DARK_TEXT, spaceAfter=4,
         ),
         "table": ParagraphStyle(
@@ -903,8 +906,8 @@ def _table(
 ) -> Table:
     header_cells = [Paragraph(_paragraph_text(value), styles["table_header"]) for value in headers]
     body_style = ParagraphStyle(
-        f"StratIQCell{font_size}", parent=styles["table"], fontSize=font_size,
-        leading=font_size + 2.0,
+        f"StratIQCell{font_size}", parent=styles["table"], fontSize=max(8.2, font_size),
+        leading=max(8.2, font_size) + 2.7,
     )
     data = [header_cells]
     for row in rows:
@@ -913,27 +916,53 @@ def _table(
             for value in row
         ])
 
-    tbl = Table(data, colWidths=list(widths), repeatRows=1, hAlign="LEFT")
+    # Fit within the actual Platypus frame, including its internal padding.
+    total = sum(widths)
+    fitted = [w * min(1.0, (A4[0] - 2 * 1.45 * cm - 12) / total) for w in widths]
+    tbl = Table(data, colWidths=fitted, repeatRows=1, hAlign="LEFT", splitInRow=1)
     tbl.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), header_color),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("GRID", (0, 0), (-1, -1), 0.35, BORDER),
+        ("LINEBELOW", (0, 0), (-1, -1), 0.35, BORDER),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, PALE_GREY]),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("LEFTPADDING", (0, 0), (-1, -1), 5),
         ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-        ("TOPPADDING", (0, 0), (-1, -1), 5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
     ]))
+    # Severity/assessment cells: retain labels as well as accessible colour cues.
+    palette = {"Critical weakness": "#FBE7E7", "Critical": "#FBE7E7", "High": "#FBE7E7",
+               "Weak": "#FDF0DC", "Medium": "#FDF0DC", "Moderate": "#FFF3CE",
+               "Strong": "#DFF3EF", "Very strong": "#DFF3EF", "Monitor": "#E8EEF5",
+               "Not assessed": "#E8EEF5", "Not scored": "#E8EEF5", "Review": "#FDF0DC"}
+    for col, header in enumerate(headers):
+        if header in ("Assessment", "Priority", "Alert level"):
+            for i, row in enumerate(rows, 1):
+                shade = palette.get(str(row[col]).title() if str(row[col]).isupper() else str(row[col]))
+                if shade:
+                    tbl.setStyle(TableStyle([("BACKGROUND", (col, i), (col, i), colors.HexColor(shade))]))
     return tbl
+
+
+class ExecutiveDocument(SimpleDocTemplate):
+    def afterFlowable(self, flowable):
+        if isinstance(flowable, Paragraph) and flowable.style.name == "StratIQH1":
+            title = flowable.getPlainText()
+            key = "section-" + title.split(".", 1)[0]
+            self.canv.bookmarkPage(key)
+            self.canv.addOutlineEntry(title, key, level=0)
+            self.notify("TOCEntry", (0, title, self.page, key))
 
 
 def _draw_header_footer(canvas, doc, brand_mode: str, title_text: str) -> None:
     page_width, page_height = A4
     brand = BRAND_GREEN if (brand_mode or "").lower().startswith("chum") else colors.HexColor("#263445")
     canvas.saveState()
-    canvas.setFillColor(PALE_GREEN if (brand_mode or "").lower().startswith("chum") else PALE_GREY)
+    canvas.setFillColor(BRAND_DARK)
     canvas.rect(0, page_height - 1.65 * cm, page_width, 1.65 * cm, fill=1, stroke=0)
+    canvas.setFillColor(BRAND_GREEN)
+    canvas.rect(0, page_height - 1.72 * cm, page_width, .07 * cm, fill=1, stroke=0)
 
     logo_path = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
     if logo_path.exists():
@@ -953,7 +982,7 @@ def _draw_header_footer(canvas, doc, brand_mode: str, title_text: str) -> None:
         except Exception:
             pass
 
-    canvas.setFillColor(brand)
+    canvas.setFillColor(colors.white)
     canvas.setFont("Helvetica-Bold", 8.5)
     canvas.drawRightString(page_width - 1.1 * cm, page_height - 0.95 * cm, title_text[:72])
     canvas.setStrokeColor(BORDER)
@@ -973,14 +1002,17 @@ def _pillar_chart(pillar_averages: Dict[str, float]) -> Optional[io.BytesIO]:
     labels = [name.title() for name, _ in ordered]
     values = [float(value) for _, value in ordered]
     fig, ax = plt.subplots(figsize=(7.4, max(2.3, 0.48 * len(labels))))
-    ax.barh(labels, values, color="#0B5E4A", height=0.58)
-    ax.set_xlim(0, 5)
-    ax.set_xlabel("Score (1-5)")
+    ax.barh(labels, values, color=["#A83232" if v < 2 else "#B7791F" if v < 4 else "#087F79" for v in values], height=0.52)
+    ax.set_xlim(0, 5.45)
+    ax.set_xlabel("Score out of 5 | Fully assessed pillars")
     ax.set_xticks([0, 1, 2, 3, 4, 5])
     ax.grid(axis="x", linestyle="--", alpha=0.25)
     ax.set_axisbelow(True)
     for index, value in enumerate(values):
-        ax.text(min(value + 0.08, 4.72), index, f"{value:.2f}", va="center", fontsize=9)
+        ax.text(value + 0.08, index, f"{value:.2f}", va="center", fontsize=9)
+    for spine in ("top", "right", "left"):
+        ax.spines[spine].set_visible(False)
+    ax.tick_params(length=0, labelcolor="#475569")
     fig.tight_layout()
     output = io.BytesIO()
     fig.savefig(output, format="png", dpi=180, bbox_inches="tight")
@@ -998,11 +1030,11 @@ def _financial_chart(financial: Dict[str, Any]) -> Optional[io.BytesIO]:
     profit = data.get("profit") if isinstance(data.get("profit"), list) else []
     labels = ["Year -2", "Year -1", "Current year"]
     fig, ax = plt.subplots(figsize=(7.2, 3.2))
-    ax.plot(labels, rev[:3], marker="o", linewidth=2.2, label="Revenue")
+    ax.plot(labels, rev[:3], marker="o", linewidth=2.5, label="Revenue", color="#087F79")
     if len(ebitda) >= 3 and all(value is not None for value in ebitda[:3]):
-        ax.plot(labels, ebitda[:3], marker="o", linewidth=1.8, label="EBITDA")
+        ax.plot(labels, ebitda[:3], marker="o", linewidth=2, label="EBITDA", color="#31577E")
     if len(profit) >= 3 and all(value is not None for value in profit[:3]):
-        ax.plot(labels, profit[:3], marker="o", linewidth=1.8, label="Net profit")
+        ax.plot(labels, profit[:3], marker="o", linewidth=2, label="Net profit", color="#B7791F")
     currency = str(financial.get("currency_code") or "Not specified")
     scale = str(financial.get("amount_scale") or "Not specified")
     basis = currency if currency not in ("Not specified", "Other") else "source unit"
@@ -1011,6 +1043,9 @@ def _financial_chart(financial: Dict[str, Any]) -> Optional[io.BytesIO]:
     ax.set_ylabel(f"Amount ({basis})")
     ax.grid(axis="y", linestyle="--", alpha=0.25)
     ax.legend(frameon=False, loc="best")
+    for spine in ("top", "right", "left"):
+        ax.spines[spine].set_visible(False)
+    ax.tick_params(length=0, labelcolor="#475569")
     fig.tight_layout()
     output = io.BytesIO()
     fig.savefig(output, format="png", dpi=180, bbox_inches="tight")
@@ -1057,6 +1092,47 @@ def _build_roadmap(recommendations: Sequence[Dict[str, str]]) -> List[Dict[str, 
 # PDF assembly
 # ---------------------------------------------------------------------------
 
+def _metric_cards(items, styles):
+    label = ParagraphStyle("MetricLabel", parent=styles["small"], textColor=BRAND_GREEN, fontName="Helvetica-Bold", fontSize=8.2, leading=10)
+    value = ParagraphStyle("MetricValue", parent=styles["body"], fontName="Helvetica-Bold", fontSize=19, leading=23, textColor=BRAND_DARK)
+    cells = [[[_p(a, label), _p(b, value), _p(c, styles["small"])] for a,b,c in items]]
+    width = A4[0] - 2 * 1.45 * cm - 12
+    tbl = Table(cells, colWidths=[width/len(items)]*len(items), hAlign="LEFT")
+    tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),PALE_GREY), ("BOX",(0,0),(-1,-1),.5,BORDER),
+        ("INNERGRID",(0,0),(-1,-1),.5,BORDER), ("TOPPADDING",(0,0),(-1,-1),12),
+        ("BOTTOMPADDING",(0,0),(-1,-1),10), ("LEFTPADDING",(0,0),(-1,-1),10), ("VALIGN",(0,0),(-1,-1),"TOP")]))
+    return tbl
+
+
+def _notice(title, body, styles, warning=True):
+    tbl = Table([[[_p(title, styles["h2"]), _p(body, styles["body"])]]], colWidths=[A4[0] - 2 * 1.45 * cm - 12], hAlign="LEFT", splitInRow=1)
+    tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),colors.HexColor("#FFF3DC") if warning else PALE_GREEN),
+        ("LINEBEFORE",(0,0),(0,-1),3,RISK_AMBER if warning else BRAND_GREEN), ("LEFTPADDING",(0,0),(-1,-1),12), ("TOPPADDING",(0,0),(-1,-1),8), ("BOTTOMPADDING",(0,0),(-1,-1),8)]))
+    return tbl
+
+
+def _narrative_flowables(text, styles):
+    # Escape every model-authored span; only locally generated bold tags are allowed.
+    result = []
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        heading = re.match(r"^#{1,6}\s+(.+)$", line)
+        if heading:
+            result.append(_p(heading.group(1).strip("* "), styles["h2"]))
+            continue
+        if line.startswith("**") and line.endswith("**") and line.count("**") == 2 and len(line) < 120:
+            result.append(_p(line[2:-2], styles["h2"]))
+            continue
+        bullet = re.match(r"^[-*]\s+(.+)$", line)
+        body = bullet.group(1) if bullet else line
+        parts = re.split(r"(\*\*[^*]+\*\*)", body)
+        markup = "".join("<b>" + html.escape(part[2:-2], quote=False) + "</b>" if part.startswith("**") and part.endswith("**") else html.escape(part, quote=False) for part in parts)
+        result.append(Paragraph(("- " if bullet else "") + markup, styles["bullet"] if bullet else styles["body"]))
+    return result
+
+
 def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     styles = _styles(brand_mode)
     review = context["review"]
@@ -1071,7 +1147,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     risks = context.get("risks") or []
 
     buffer = io.BytesIO()
-    doc = SimpleDocTemplate(
+    doc = ExecutiveDocument(
         buffer,
         pagesize=A4,
         leftMargin=1.45 * cm,
@@ -1085,43 +1161,32 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
 
     story: List[Any] = []
 
-    # 1. Cover
-    story.append(Spacer(1, 1.5 * cm))
-    logo_path = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
-    if logo_path.exists():
-        try:
-            logo = Image(str(logo_path))
-            target_height = 2.0 * cm
-            logo.drawHeight = target_height
-            logo.drawWidth = logo.imageWidth * target_height / logo.imageHeight
-            if logo.drawWidth > 5.2 * cm:
-                logo.drawWidth = 5.2 * cm
-                logo.drawHeight = logo.imageHeight * 5.2 * cm / logo.imageWidth
-            logo.hAlign = "CENTER"
-            story.append(logo)
-        except Exception:
-            pass
-    story.append(Spacer(1, 1.0 * cm))
-    story.append(Paragraph("CHUMCRED BUSINESS ADVISORY", styles["subtitle"]))
-    story.append(Spacer(1, 0.25 * cm))
-    story.append(Paragraph("Data-Driven Strategy &amp; Performance Advisory", styles["subtitle"]))
-    story.append(Spacer(1, 1.2 * cm))
-    story.append(Paragraph("EXECUTIVE BUSINESS<br/>DIAGNOSTIC &amp; ADVISORY REPORT", styles["title"]))
-    story.append(Spacer(1, 0.8 * cm))
-    story.append(Paragraph(_paragraph_text(company), ParagraphStyle(
-        "CoverCompany", parent=styles["title"], fontSize=18, leading=23,
-    )))
-    story.append(Spacer(1, 0.35 * cm))
-    story.append(Paragraph(f"Industry: {_paragraph_text(industry)}", styles["subtitle"]))
-    story.append(Paragraph(f"Review ID: {_paragraph_text(review.get('id'))}", styles["subtitle"]))
-    story.append(Paragraph(f"Report generated: {_paragraph_text(context.get('generated_at'))}", styles["subtitle"]))
+    # Cover and live table of contents.
+    story.append(Spacer(1, 1.8 * cm))
+    story.append(_p("CHUMCRED  /  STRATIQ INTELLIGENCE", styles["h2"]))
+    story.append(Spacer(1, .8 * cm))
+    story.append(Paragraph("Executive Business<br/>Diagnostic &amp;<br/>Advisory Report", styles["title"]))
+    story.append(Spacer(1, .8 * cm))
+    story.append(_p(company, ParagraphStyle("CoverCompany", parent=styles["title"], fontSize=21, leading=26)))
+    story.append(_p(f"{industry}  |  Review #{review.get('id')}", styles["subtitle"]))
+    story.append(_p(f"Generated: {context.get('generated_at')}", styles["subtitle"]))
     if review.get("created_at"):
-        story.append(Paragraph(f"Review created: {_paragraph_text(review.get('created_at'))}", styles["subtitle"]))
-    story.append(Spacer(1, 4.4 * cm))
-    story.append(Paragraph(
-        "Prepared by <b>Chumcred Consulting</b><br/>CONFIDENTIAL - For authorised management and board use only",
-        styles["subtitle"],
-    ))
+        story.append(_p(f"Review created: {review['created_at']}", styles["subtitle"]))
+    story.append(Spacer(1, 1.2 * cm))
+    story.append(_metric_cards([
+        ("BUSINESS HEALTH", f"{_fmt_num(bhi, 2)} / 5", context.get("bhi_status", "Not available")),
+        ("PILLAR COVERAGE", _fmt_percent(context.get("weighted_pillar_coverage_pct"), 1), "Configured weight assessed"),
+        ("KPI COVERAGE", _fmt_percent(context.get("coverage_pct"), 1), "Configured KPI definitions"),
+    ], styles))
+    story.append(Spacer(1, 1.3 * cm))
+    story.append(_p("Prepared for authorised management and board use. Evidence-led diagnostic; not an audit or assurance opinion.", styles["body"]))
+    story.append(PageBreak())
+    story.append(Paragraph("Report contents", styles["title"]))
+    story.append(_p("Navigate the assessment, evidence, risk priorities and proposed management actions.", styles["body"]))
+    toc = TableOfContents()
+    toc.levelStyles = [ParagraphStyle("ContentsEntry", parent=styles["body"], fontSize=10.5, leading=23, leftIndent=0, rightIndent=24)]
+    toc.dotsMinLevel = 0
+    story.append(toc)
     story.append(PageBreak())
 
     # 2. Executive intelligence summary
@@ -1136,18 +1201,13 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         ["Pillars fully assessed", f"{len(context.get('assessed_pillars') or [])} / {len(context.get('pillar_weights') or {})}", "KPI coverage", _fmt_percent(context.get("coverage_pct"), 1)],
         ["Priority weaknesses", str(len(context.get("weak_kpis", []))), "Strong KPIs", str(len(context.get("strong_kpis", [])))],
     ]
-    summary_table = Table(summary_rows, colWidths=[4.0 * cm, 4.8 * cm, 4.0 * cm, 4.5 * cm])
-    summary_table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (0, -1), PALE_GREEN),
-        ("BACKGROUND", (2, 0), (2, -1), PALE_GREY),
-        ("TEXTCOLOR", (0, 0), (-1, -1), DARK_TEXT),
-        ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
-        ("FONTNAME", (2, 0), (2, -1), "Helvetica-Bold"),
-        ("GRID", (0, 0), (-1, -1), 0.4, BORDER),
-        ("FONTSIZE", (0, 0), (-1, -1), 8.2),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("PADDING", (0, 0), (-1, -1), 7),
-    ]))
+    summary_table = _table(["Measure", "Result", "Measure", "Result"], summary_rows, [4.0 * cm, 4.8 * cm, 4.0 * cm, 4.5 * cm], styles)
+    story.append(_metric_cards([
+        ("BUSINESS HEALTH", f"{_fmt_num(bhi, 2)} / 5", context.get("bhi_label", "Not available")),
+        ("PRIORITY WEAKNESSES", str(len(context.get("weak_kpis", []))), "Scored KPIs at or below 2"),
+        ("STRONG KPIs", str(len(context.get("strong_kpis", []))), "Scored KPIs at or above 4"),
+    ], styles))
+    story.append(Spacer(1, .25 * cm))
     story.append(summary_table)
     story.append(Spacer(1, 0.35 * cm))
     story.append(Paragraph("Management interpretation", styles["h2"]))
@@ -1166,7 +1226,6 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             story.append(_bullet(
                 f"{row['name']} ({row['pillar']}) scored {_fmt_num(row['score'], 1)}/5.0 and should be included in the first corrective-action review.", styles
             ))
-    story.append(PageBreak())
 
     # 3. Business health and pillar performance
     _add_section(story, "2. Business Health and Pillar Performance", styles)
@@ -1211,7 +1270,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         story.append(Spacer(1, 0.35 * cm))
         chart = _pillar_chart(context.get("assessed_pillar_averages") or {})
         if chart:
-            story.append(Image(chart, width=16.8 * cm, height=8.2 * cm, kind="proportional"))
+            story.append(Image(chart, width=16.8 * cm, height=5.9 * cm, kind="proportional"))
     else:
         story.append(_p("No configured pillar weights are available for this review.", styles["body"]))
 
@@ -1253,7 +1312,6 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             story.append(_bullet(
                 f"{pillar.title()}: {score:.2f}/5.00 ({band}). {interpretation} Recorded KPI evidence: {drivers}.", styles
             ))
-    story.append(PageBreak())
 
     # 4. KPI scorecard
     _add_section(story, "3. Detailed KPI Performance Scorecard", styles)
@@ -1300,7 +1358,6 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             ))
     else:
         story.append(_p("No scored KPI results were found for this review. Complete Data Input and Scoring before generating a diagnostic report.", styles["body"]))
-    story.append(PageBreak())
 
     # 5. Financial analysis
     _add_section(story, "4. Financial Health and Intelligence", styles)
@@ -1314,6 +1371,8 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         amount_scale = financial.get("amount_scale") or "Not specified"
         basis_text = f"Currency: {currency_code}; amount scale: {amount_scale}."
         story.append(_p(basis_text, styles["small"]))
+        if financial.get("warnings"):
+            story.append(_notice("Reconciliation required", "The supplied financial values have unresolved validation warnings. Treat profitability, returns and the financial component of the business health assessment as provisional pending source reconciliation.", styles))
         if len(rev) >= 3 and len(ebitda) >= 3 and len(profit) >= 3 and all(value is not None for value in rev[:3] + ebitda[:3] + profit[:3]):
             financial_rows = []
             for index, year_label in enumerate(("Year -2", "Year -1", "Current year")):
@@ -1333,7 +1392,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             story.append(Spacer(1, 0.25 * cm))
             chart = _financial_chart(financial)
             if chart:
-                story.append(Image(chart, width=16.5 * cm, height=7.2 * cm, kind="proportional"))
+                story.append(Image(chart, width=16.5 * cm, height=6.1 * cm, kind="proportional"))
 
         ratio_rows = []
         metric_labels = [
@@ -1384,38 +1443,45 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             styles["body"],
         ))
 
-    insights = financial_ai.get("insights") or []
-    alerts = financial_ai.get("alerts") or []
-    story.append(Paragraph("Financial Analyzer commentary and alerts", styles["h2"]))
-    ai_status = financial_ai.get("ai_status") or "not_run"
-    if ai_status == "generated":
-        story.append(_p("AI commentary status: successfully generated. Rules-based findings and AI commentary are shown as separate outputs.", styles["small"]))
-    elif ai_status == "unavailable":
-        story.append(_p("AI commentary status: not generated because the AI service was unavailable or not configured. The report uses rules-based findings and recorded data-quality warnings only.", styles["small"]))
-    else:
-        story.append(_p("AI commentary status: no verifiable successful AI generation is recorded for this assessment.", styles["small"]))
-    if insights:
-        for item in insights[:20]:
+    # Recompute current rule-based findings; never request external AI during an export.
+    story.append(Paragraph("Financial findings and saved advisory commentary", styles["h2"]))
+    if financial.get("available"):
+        from core.finance_advisor import generate_finance_insights
+        from core.finance_alerts import generate_finance_alerts
+        current = analyze_financials(financial["data"])
+        findings = generate_finance_insights(current, allow_ai=False).get("rule_insights", [])
+        for item in findings:
             story.append(_bullet(item, styles))
+        alerts = generate_finance_alerts(current)
     else:
-        story.append(_bullet("No saved Financial Analyzer insights were found for this review.", styles))
+        current, alerts = {}, []
+        story.append(_p("No current financial analysis is available.", styles["body"]))
+    narrative = financial_ai.get("ai_analysis")
+    status = financial_ai.get("ai_status")
+    if status == "generated" and isinstance(narrative, str) and narrative.strip():
+        saved_metrics = financial_ai.get("metrics")
+        if not isinstance(saved_metrics, dict) or not saved_metrics or not current:
+            story.append(_notice("Unverified saved commentary", "Saved commentary is available, but its alignment with current financial figures cannot be verified. Refresh the financial analysis before relying on it.", styles))
+        elif saved_metrics != current.get("metrics") or financial_ai.get("data_quality_warnings", []) != current.get("data_quality_warnings", []):
+            story.append(_notice("Outdated saved commentary", "The saved metrics or warnings differ from the current analysis. Commentary is withheld until the Financial Analyzer is refreshed.", styles))
+            narrative = None
+        else:
+            story.append(_p("Saved AI commentary: recorded metrics and warnings match the current calculation. This does not establish full source provenance or confirm root causes.", styles["small"]))
+        if narrative:
+            story.extend(_narrative_flowables(narrative, styles))
+    else:
+        story.append(_p("No verifiable successful saved AI commentary is available. Current rule-based findings remain separate.", styles["body"]))
     if alerts:
-        alert_rows = []
-        for item in alerts[:20]:
-            if isinstance(item, (list, tuple)) and len(item) >= 2:
-                level, message = item[0], item[1]
-            elif isinstance(item, dict):
-                level, message = item.get("level", "INFO"), item.get("message", item.get("description", ""))
-            else:
-                level, message = "INFO", item
-            alert_rows.append([str(level), str(message)])
-        story.append(_table(["Alert level", "Saved financial alert"], alert_rows, [3.0 * cm, 15.0 * cm], styles))
+        story.append(Paragraph("Current financial risk signals", styles["h2"]))
+        story.append(_table(["Alert level", "Current financial alert"], alerts, [3 * cm, 15 * cm], styles))
     else:
-        story.append(_bullet("No saved Financial Analyzer risk alerts were found for this review.", styles))
+        story.append(_p("No configured current financial alert was identified from the available inputs; this is not assurance of financial stability.", styles["small"]))
     # Continue with the reference comparison on the next available space.
 
     # 6. Benchmark reference comparison
     _add_section(story, "5. Configured Reference Comparison", styles)
+    if context.get("bhi_status") != "FINAL":
+        story.append(_p("Overall BHI comparison is omitted because assessment coverage is incomplete. Only fully assessed pillars are compared.", styles["small"]))
     if context.get("benchmarks"):
         benchmark_rows = []
         for item in context["benchmarks"]:
@@ -1446,7 +1512,6 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             "No external peer data was supplied, so this report does not manufacture a sector benchmark.",
             styles["body"],
         ))
-    story.append(PageBreak())
 
     # 7. SWOT
     _add_section(story, "6. Evidence-Based SWOT Assessment", styles)
@@ -1468,7 +1533,6 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         "competitor, regulatory, customer research or operating-environment assessment.",
         styles["small"],
     ))
-    story.append(PageBreak())
 
     # 8. Risk register
     _add_section(story, "7. Business Risk Register", styles)
@@ -1525,7 +1589,6 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         ))
     else:
         story.append(_p("No KPI at or below 3.0/5.0 requires a dedicated root-cause investigation based on the saved scores.", styles["body"]))
-    story.append(PageBreak())
 
     # 10. Strategic recommendations
     _add_section(story, "9. Strategic Recommendations and Management Priorities", styles)
@@ -1552,7 +1615,6 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             story.append(_bullet(f"{item.get('area')}: {item.get('proposed_measure')}", styles))
     else:
         story.append(_p("No specific recommendation could be generated because no scored KPI results were available.", styles["body"]))
-    story.append(PageBreak())
 
     # 11. 30-60-90 roadmap
     _add_section(story, "10. 30-60-90 Day Management Implementation Roadmap", styles)
@@ -1564,20 +1626,18 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             item["owner"],
             item["evidence_of_completion"],
         ])
-    story.append(_table(
-        ["Phase", "Priority activities", "Accountable owner", "Evidence of completion"],
-        roadmap_rows,
-        [3.0 * cm, 7.3 * cm, 3.3 * cm, 4.4 * cm],
-        styles,
-        font_size=6.9,
-    ))
+    for period, activities, owner, evidence in roadmap_rows:
+        story.append(KeepTogether([
+            _p(period, styles["h2"]), _p(activities, styles["body"]),
+            _p(f"Proposed owner: {owner}", styles["small"]),
+            _notice("Evidence of completion", evidence, styles, warning=False),
+        ]))
     story.append(Spacer(1, 0.3 * cm))
     story.append(_p(
         "The roadmap is a proposed management sequence, not a statement that the actions have already been approved or completed. "
         "Management should confirm owners, resources, dependencies and targets before implementation.",
         styles["small"],
     ))
-    story.append(PageBreak())
 
     # 12. Methodology and data limitations
     _add_section(story, "11. Methodology, Data Coverage and Limitations", styles)
@@ -1609,8 +1669,8 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         ["Financial statement payload", "Available" if financial.get("available") else "Not available"],
         ["Financial currency / scale", f"{financial.get('currency_code', 'Not specified')} / {financial.get('amount_scale', 'Not specified')}"],
         ["Financial AI status", str(financial_ai.get("ai_status") or "Not recorded")],
-        ["Financial Analyzer insights", str(len(financial_ai.get("insights") or []))],
-        ["Financial risk alerts", str(len(financial_ai.get("alerts") or []))],
+        ["Saved Financial Analyzer insights", str(len(financial_ai.get("insights") or []))],
+        ["Saved financial risk alerts", str(len(financial_ai.get("alerts") or []))],
         ["External market / competitor evidence", "Not supplied"],
     ]
     story.append(_table(["Data element", "Status / count"], coverage_rows, [9.0 * cm, 9.0 * cm], styles))
@@ -1642,7 +1702,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     def page_callback(canvas, doc_):
         _draw_header_footer(canvas, doc_, brand_mode, "EXECUTIVE BUSINESS DIAGNOSTIC REPORT")
 
-    doc.build(story, onFirstPage=page_callback, onLaterPages=page_callback)
+    doc.multiBuild(story, onFirstPage=page_callback, onLaterPages=page_callback)
     result = buffer.getvalue()
     buffer.close()
     return result

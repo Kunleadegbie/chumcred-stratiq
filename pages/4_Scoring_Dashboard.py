@@ -248,34 +248,40 @@ if scorecard["unmapped_inputs"]:
 
 # ---------------- Executive PDF Export ----------------
 st.divider()
-st.subheader("📄 Executive Business Diagnostic & Advisory Report")
-is_export_role = role in ("admin", "ceo")
-if not is_export_role:
+st.subheader("Executive Business Diagnostic & Advisory Report")
+if role not in ("admin", "ceo"):
     st.warning("Only Admins and CEOs can export official executive reports.")
 else:
-    try:
-        with st.spinner("Preparing the executive diagnostic report..."):
-            pdf_bytes = export_report_to_pdf(review_id=review_id, brand_mode="Chumcred")
-    except Exception as exc:
-        st.error("The executive report could not be generated.")
-        st.exception(exc)
-        st.stop()
-
-    try:
-        user_id = user.get("id")
-    except Exception:
-        user_id = None
-    increment_exports(user_id=user_id, review_id=review_id, export_type="board_report_pdf")
-
-    st.caption(
-        "The report uses the same normalised weighted BHI methodology as this dashboard and distinguishes "
-        "assessed performance, missing information, financial validation warnings and management recommendations."
-    )
-    st.download_button(
-        "⬇️ Download Executive Business Diagnostic Report (PDF)",
-        data=pdf_bytes,
-        file_name=f"{company}_Executive_Diagnostic_Report.pdf".replace(" ", "_"),
-        mime="application/pdf",
-    )
+    # Scope prepared report bytes to the authenticated account and selected review.
+    user_id = user.get("id")
+    snapshot_key = "stratiq_prepared_pdf_v228"
+    if not user_id:
+        st.error("A valid authenticated account is required to prepare a report.")
+    else:
+        identity = (int(user_id), role, review_id)
+        snapshot = st.session_state.get(snapshot_key)
+        if not isinstance(snapshot, dict) or snapshot.get("identity") != identity:
+            st.session_state.pop(snapshot_key, None)
+            snapshot = None
+        st.caption("Prepare a fresh report from current saved inputs. One successful preparation records one export usage; downloading the prepared copy again does not count another export.")
+        if st.button("Prepare executive PDF", key="prepare_executive_pdf_v228", type="primary"):
+            st.session_state.pop(snapshot_key, None)
+            snapshot = None
+            try:
+                with st.spinner("Preparing the executive diagnostic report..."):
+                    pdf_bytes = export_report_to_pdf(review_id=review_id, brand_mode="Chumcred")
+                    if not isinstance(pdf_bytes, bytes) or not pdf_bytes.startswith(b"%PDF-"):
+                        raise ValueError("Invalid PDF output")
+                    increment_exports(user_id=user_id, review_id=review_id, export_type="board_report_pdf")
+                snapshot = {"identity": identity, "pdf": pdf_bytes}
+                st.session_state[snapshot_key] = snapshot
+                st.success("Executive PDF prepared and export usage recorded.")
+            except Exception:
+                st.error("The executive report could not be prepared or its usage could not be recorded. Please try again.")
+        if snapshot:
+            st.caption("Prepared snapshot. If saved inputs or commentary change, prepare a new report before using this copy.")
+            st.download_button("Download prepared executive PDF", data=snapshot["pdf"],
+                file_name=f"{company}_Executive_Diagnostic_Report.pdf".replace(" ", "_"), mime="application/pdf",
+                key="download_executive_pdf_v228")
 
 render_footer()

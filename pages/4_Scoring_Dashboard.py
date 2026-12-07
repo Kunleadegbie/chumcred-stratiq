@@ -1,226 +1,186 @@
-# pages/4_Scoring_Dashboard.py
+# pages/4_Scoring_Dashboard.py — Centralised KPI scoring and Executive Reporting V2.1
 
-import math
 import streamlit as st
 
-from core.roles import ROLE_PAGES
-from core.kpi_registry import load_kpis
+from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
+from components.styling import apply_talentiq_sidebar_style
+from components.sidebar import render_sidebar
+from components.footer import render_footer
+from core.scoring_engine import compute_scorecard
 from core.pdf_engine import export_report_to_pdf
-
 from db.repository import (
     get_reviews,
     get_review_by_id,
     get_kpi_inputs,
     save_scores,
-    increment_exports
+    increment_exports,
 )
 
-from components.styling import apply_talentiq_sidebar_style
-from components.sidebar import render_sidebar
-from components.footer import render_footer
 
-
-# ---------------- Auth Guard ----------------
+# ---------------- Authentication and existing role permissions ----------------
 if "user" not in st.session_state:
     st.switch_page("pages/Login.py")
     st.stop()
 
-# ---------------- Role Guard ----------------
-role_raw = (st.session_state["user"].get("role") or "").strip()
+user = st.session_state.get("user") or {}
+role_raw = str(user.get("role") or "").strip()
 role = role_raw.lower()
+allowed_paths = [path for _label, path in NAVIGATION_ROLE_PAGES.get(role_raw, [])]
+if "pages/4_Scoring_Dashboard.py" not in allowed_paths:
+    st.error("Access denied. Your account is not authorised to view the Scoring Dashboard.")
+    st.stop()
 
-page_name = "4_Scoring_Dashboard"
-allowed = ROLE_PAGES.get(role_raw, ROLE_PAGES.get(role, [])) or []
-
-# Support both formats: list[str] OR list[tuple(label,path)]
-allowed_names = set()
-for item in allowed:
-    if isinstance(item, str):
-        allowed_names.add(item)
-    elif isinstance(item, (list, tuple)) and item:
-        allowed_names.add(str(item[0]))
-        allowed_names.add(str(item[1]))
-
-# Don’t hard-block if ROLE_PAGES format differs
-# (keeps app usable in production)
-# if (page_name not in allowed_names) and (page_name not in allowed):
-#     st.error("⛔ Access denied.")
-#     st.stop()
-
-
-# ---------------- UI Styling + Sidebar ----------------
 apply_talentiq_sidebar_style()
 render_sidebar()
-
 st.title("📊 Scoring Dashboard")
+st.caption("One authoritative scoring engine is used for KPI scores, pillar averages and the Business Health Index.")
 
-
-# ---------------- Helpers ----------------
-
-def _safe_float(x, default=0.0) -> float:
-    try:
-        if x is None:
-            return float(default)
-        v = float(x)
-        if math.isnan(v) or math.isinf(v):
-            return float(default)
-        return v
-    except Exception:
-        return float(default)
-
-
-def _score_from_rules(value: float, rules: list) -> float:
-    """
-    rules: [{"min":..., "max":..., "score":...}, ...]
-    """
-    v = _safe_float(value, 0.0)
-
-    for r in rules or []:
-        mn = r.get("min", None)
-        mx = r.get("max", None)
-        sc = r.get("score", 0)
-
-        ok_min = True if mn is None else (v >= float(mn))
-        ok_max = True if mx is None else (v <= float(mx))
-
-        if ok_min and ok_max:
-            return float(sc)
-
-    # fallback
-    return 0.0
-
-
-def _compute_scores(kpi_defs: dict, inputs: dict):
-    """
-    Returns:
-      kpi_rows: list of dicts for report table
-      pillar_avgs: dict pillar->avg
-      bhi: float
-    """
-    kpi_rows = []
-    pillar_map = {}
-
-    for kpi_id, cfg in (kpi_defs or {}).items():
-        pillar = (cfg.get("pillar") or "OTHER").strip().upper()
-        name = cfg.get("name") or kpi_id
-
-        val = _safe_float(inputs.get(kpi_id, 0.0), 0.0)
-        score = _safe_float(_score_from_rules(val, cfg.get("scoring_rules") or []), 0.0)
-
-        kpi_rows.append({
-            "kpi_id": kpi_id,
-            "name": name,
-            "pillar": pillar,
-            "value": val,
-            "score": score
-        })
-
-        pillar_map.setdefault(pillar, []).append(score)
-
-    pillar_avgs = {}
-    for p, arr in pillar_map.items():
-        if not arr:
-            pillar_avgs[p] = 0.0
-        else:
-            pillar_avgs[p] = round(sum(arr) / max(len(arr), 1), 2)
-
-    # BHI = average of pillar averages (only non-empty)
-    if pillar_avgs:
-        bhi = round(sum(pillar_avgs.values()) / max(len(pillar_avgs), 1), 2)
-    else:
-        bhi = 0.0
-
-    return kpi_rows, pillar_avgs, bhi
-
-
-# ---------------- Reviews ----------------
 reviews = get_reviews()
-
 if not reviews:
-    st.warning("No reviews found yet.")
-    st.info("Start with: New Review → Data Input → Scoring")
+    st.warning("No reviews found yet. Start with New Review, then complete the KPI Data Input.")
     render_footer()
     st.stop()
 
-review_map = {f"{r[1]} (#{r[0]})": r[0] for r in reviews}
-
-selected = st.selectbox("Select Review", list(review_map.keys()))
+review_map = {f"{review[1]} (#{review[0]})": int(review[0]) for review in reviews}
+labels = list(review_map)
+active_review = st.session_state.get("active_review")
+default_index = next((i for i, label in enumerate(labels) if review_map[label] == active_review), 0)
+selected = st.selectbox("Select Review", labels, index=default_index, key="scoring_selected_review")
 review_id = review_map[selected]
 st.session_state["active_review"] = review_id
 
 review = get_review_by_id(review_id)
-company = (review[1] if review else "") or "Company"
-industry = (review[2] if review else "") or "Industry"
+company = (review[1] if review and len(review) > 1 else "") or "Company"
+industry = (review[2] if review and len(review) > 2 else "") or "Industry"
 
+st.subheader("KPI Scoring and Assessment Coverage")
+inputs = get_kpi_inputs(review_id) or {}
+scorecard = compute_scorecard(inputs)
+kpi_rows = scorecard["kpi_rows"]
+pillar_avgs = scorecard["pillar_scores"]
+bhi = scorecard["bhi"]
 
-# ---------------- Scoring Engine ----------------
-st.subheader("Scoring Engine")
+# Prepare a write payload, but do not mutate the saved score records merely
+# because the dashboard was opened. The user explicitly confirms persistence.
+kpi_scores_map = {
+    row["kpi_id"]: row["score"]
+    for row in kpi_rows
+    if row["status"] == "SCORED" and row["score"] is not None
+}
 
-kpi_defs = load_kpis()  # from data/kpi_definitions.json
-inputs = get_kpi_inputs(review_id)  # values from Data Input + Financial Analyzer save
+metric_cols = st.columns(3)
+with metric_cols[0]:
+    st.metric("Business Health Index", "Not available" if bhi is None else f"{bhi:.2f} / 5.00")
+with metric_cols[1]:
+    st.metric("Weighted pillar coverage", f"{scorecard['weighted_assessment_coverage_pct']:.1f}%")
+with metric_cols[2]:
+    st.metric("KPI coverage", f"{scorecard['kpi_coverage_pct']:.1f}%")
 
-kpi_rows, pillar_avgs, bhi = _compute_scores(kpi_defs, inputs)
-
-# Save to DB so Benchmarking/other pages can read
-kpi_scores_map = {r["kpi_id"]: r["score"] for r in kpi_rows}
-save_scores(review_id, bhi, pillar_avgs, kpi_scores_map)
-
-
-# ---------------- UI OUTPUT ----------------
-st.markdown("### 📋 KPI Scores")
-for r in kpi_rows:
-    st.write(f"**{r['kpi_id']}** — value: {_safe_float(r['value'],0.0):.2f} | score: {_safe_float(r['score'],0.0):.1f} | pillar: {r['pillar']}")
-
-st.markdown("### 📊 Pillar Averages")
-for p, v in pillar_avgs.items():
-    st.metric(p, _safe_float(v, 0.0))
-
-st.markdown("### Business Health Index (BHI)")
-st.metric("BHI", _safe_float(bhi, 0.0))
-
-
-# ---------------- Board Report Export ----------------
-st.divider()
-st.subheader("📄 Board Report Export")
-
-is_export_role = role in ("admin", "ceo")
-
-# IMPORTANT FIX:
-# Admin/CEO can always export (no billing limit check here).
-if not is_export_role:
-    st.warning("Only Admins and CEOs can export official reports.")
+if scorecard["bhi_status"] == "PROVISIONAL":
+    outstanding = list(scorecard["unassessed_pillars"])
+    for pillar in scorecard["partially_assessed_pillars"]:
+        valid = scorecard["pillar_valid_kpi_counts"].get(pillar, 0)
+        expected = scorecard["pillar_expected_kpi_counts"].get(pillar, 0)
+        outstanding.append(f"{pillar} (partial: {valid}/{expected} KPIs)")
+    missing = ", ".join(outstanding) or "additional weighted assessment coverage"
+    st.warning(
+        f"Provisional BHI: {scorecard['weighted_assessment_coverage_pct']:.1f}% of configured pillar weight is fully assessed. "
+        f"Outstanding pillar(s): {missing}. Partially assessed and unassessed pillars are excluded from the BHI denominator and are not scored as zero."
+    )
 else:
-    # The central PDF engine reads the selected review's saved KPI,
-    # score-summary, financial-raw and AI-report records from the same
-    # database connection configuration used by the rest of StratIQ.
+    st.success("Final BHI: all configured weighted pillars have assessment coverage.")
+
+st.caption(
+    "Method: each pillar score is the arithmetic mean of its scored KPIs. "
+    "The BHI is the configured-weighted average of fully assessed pillars, normalised by their configured weights. A pillar contributes only when every configured KPI in that pillar has a valid score."
+)
+
+st.info(
+    "The figures above are recalculated from the current saved KPI inputs. "
+    "Saving will update only this review's derived score records and BHI summary; it will not change KPI inputs, financial statements, users or subscriptions."
+)
+if st.button("💾 Save Recalculated Scores and BHI", key=f"save_scorecard_{review_id}", disabled=not bool(kpi_scores_map)):
+    if bhi is not None:
+        save_scores(review_id, bhi, pillar_avgs, kpi_scores_map)
+    else:
+        scored_rows = [row for row in kpi_rows if row["status"] == "SCORED"]
+        save_scores(review_id, scored_rows)
+    st.success("Recalculated KPI scores and BHI have been saved for this review.")
+    st.rerun()
+
+st.markdown("### Pillar Performance")
+if pillar_avgs:
+    pillar_rows = []
+    for pillar in scorecard["pillar_weights"]:
+        score = pillar_avgs.get(pillar)
+        weight = scorecard["pillar_weights"].get(pillar, 0.0)
+        status = scorecard["pillar_status"].get(pillar, "NOT_ASSESSED")
+        valid = scorecard["pillar_valid_kpi_counts"].get(pillar, 0)
+        expected = scorecard["pillar_expected_kpi_counts"].get(pillar, 0)
+        if status == "ASSESSED":
+            score_text = f"{score:.2f} / 5.00"
+            status_text = "Assessed"
+        elif status == "PARTIALLY_ASSESSED":
+            score_text = f"Indicative: {score:.2f} / 5.00"
+            status_text = f"Partial ({valid}/{expected}); excluded from BHI"
+        elif status == "UNCONFIGURED":
+            score_text = "Not assessed"
+            status_text = "No KPI definitions configured"
+        else:
+            score_text = "Not assessed"
+            status_text = "No valid KPI values"
+        pillar_rows.append({
+            "Pillar": pillar.title(),
+            "Configured weight": f"{weight * 100.0:.1f}%",
+            "Score": score_text,
+            "Status": status_text,
+        })
+    st.dataframe(pillar_rows, use_container_width=True, hide_index=True)
+else:
+    st.info("No valid KPI values are available to calculate pillar averages.")
+
+st.markdown("### Detailed KPI Scorecard")
+for row in kpi_rows:
+    value = "Not supplied" if row["value"] is None else f"{row['value']:,.2f}{'%' if row['unit'] in ('percent', '%', 'percentage') else ''}"
+    score = "Not assessed" if row["score"] is None else f"{row['score']:.1f} / 5.0"
+    status = row["status"].replace("_", " ").title()
+    st.write(f"**{row['name']}** ({row['kpi_id']}) — {value} | {score} | {row['pillar'].title()} | {status}")
+    if row.get("reason") and row["status"] != "SCORED":
+        st.caption(row["reason"])
+
+if scorecard["unmapped_inputs"]:
+    st.info("KPI inputs without a matching configured definition were not included in scoring: " + ", ".join(scorecard["unmapped_inputs"]))
+
+# ---------------- Executive PDF Export ----------------
+st.divider()
+st.subheader("📄 Executive Business Diagnostic & Advisory Report")
+is_export_role = role in ("admin", "ceo")
+if not is_export_role:
+    st.warning("Only Admins and CEOs can export official executive reports.")
+else:
     try:
-        with st.spinner("Preparing the expanded executive diagnostic report..."):
-            pdf_bytes = export_report_to_pdf(
-                review_id=review_id,
-                brand_mode="Chumcred",
-            )
+        with st.spinner("Preparing the executive diagnostic report..."):
+            pdf_bytes = export_report_to_pdf(review_id=review_id, brand_mode="Chumcred")
     except Exception as exc:
         st.error("The executive report could not be generated.")
         st.exception(exc)
         st.stop()
 
-    # track exports
     try:
-        user_id = st.session_state["user"].get("id")
+        user_id = user.get("id")
     except Exception:
         user_id = None
     increment_exports(user_id=user_id, review_id=review_id, export_type="board_report_pdf")
 
     st.caption(
-        "The expanded report covers executive findings, BHI and pillar analysis, detailed KPI interpretation, "
-        "financial intelligence where data is available, evidence-based SWOT, risk register, strategic actions, "
-        "a 30-60-90 day roadmap and data limitations."
+        "The report uses the same normalised weighted BHI methodology as this dashboard and distinguishes "
+        "assessed performance, missing information, financial validation warnings and management recommendations."
     )
     st.download_button(
         "⬇️ Download Executive Business Diagnostic Report (PDF)",
         data=pdf_bytes,
         file_name=f"{company}_Executive_Diagnostic_Report.pdf".replace(" ", "_"),
-        mime="application/pdf"
+        mime="application/pdf",
     )
 
 render_footer()

@@ -1,133 +1,105 @@
+import math
 import streamlit as st
 
-from core.roles import ROLE_PAGES
+from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
 from db.repository import get_reviews, get_kpi_inputs, save_kpi_value
 from core.kpi_registry import load_kpis
-
 from components.styling import apply_talentiq_sidebar_style
 from components.sidebar import render_sidebar
 from components.footer import render_footer
 
 
-# ---------------- Auth Guard ----------------
+# ---------------- Authentication and existing role permissions ----------------
 if "user" not in st.session_state:
     st.switch_page("pages/Login.py")
     st.stop()
 
-# ---------------- Role Guard ----------------
-role = (st.session_state["user"].get("role") or "").strip()
-page_name = "3_Data_Input"
+user = st.session_state.get("user") or {}
+role = str(user.get("role") or "").strip()
+allowed_paths = [path for _label, path in NAVIGATION_ROLE_PAGES.get(role, [])]
+if "pages/3_Data_Input.py" not in allowed_paths:
+    st.error("Access denied. Your account is not authorised to edit KPI data.")
+    st.stop()
 
-allowed = ROLE_PAGES.get(role, [])
-allowed_names = set()
-for item in allowed:
-    if isinstance(item, str):
-        allowed_names.add(item)
-    elif isinstance(item, (list, tuple)) and item:
-        allowed_names.add(str(item[0]))
-        allowed_names.add(str(item[1]))
-
-# Keep app usable even if ROLE_PAGES structure differs
-if (page_name not in allowed_names) and (page_name not in allowed):
-    pass
-
-
-# ---------------- UI Styling + Sidebar ----------------
 apply_talentiq_sidebar_style()
 render_sidebar()
-
 st.title("📝 KPI Data Input")
+st.caption("Blank values are treated as missing, not as zero. Existing values are not overwritten by blank submissions.")
 
-# Flash success message (survives rerun)
 if st.session_state.pop("_kpi_flash_saved", False):
-    st.success("✅ KPI data saved.")
+    st.success("KPI data saved.")
 
-# ---------------- Reviews ----------------
 reviews = get_reviews()
 if not reviews:
     st.warning("Create a review first.")
     render_footer()
     st.stop()
 
-review_labels = [f"{r[1]} (#{r[0]})" for r in reviews]
-review_map = {label: r[0] for label, r in zip(review_labels, reviews)}
+review_labels = [f"{review[1]} (#{review[0]})" for review in reviews]
+review_map = {label: review[0] for label, review in zip(review_labels, reviews)}
 
-# Persist selection across reruns
 if "selected_review_label" not in st.session_state:
     active_review = st.session_state.get("active_review")
-    if active_review:
-        match = None
-        for lbl, rid in review_map.items():
-            if rid == active_review:
-                match = lbl
-                break
-        st.session_state["selected_review_label"] = match or review_labels[0]
-    else:
-        st.session_state["selected_review_label"] = review_labels[0]
+    selected_label = next((label for label, rid in review_map.items() if rid == active_review), None)
+    st.session_state["selected_review_label"] = selected_label or review_labels[0]
 
-default_index = 0
-if st.session_state["selected_review_label"] in review_labels:
-    default_index = review_labels.index(st.session_state["selected_review_label"])
+if st.session_state.get("selected_review_label") not in review_map:
+    st.session_state["selected_review_label"] = review_labels[0]
 
 selected = st.selectbox(
     "Select Review",
     review_labels,
-    index=default_index,
-    key="selected_review_label"
+    key="selected_review_label",
 )
-
 review_id = int(review_map[selected])
 st.session_state["active_review"] = review_id
 
-# If review changed, clear widget keys so inputs always reflect DB
-prev_review = st.session_state.get("_prev_review_id")
-if prev_review != review_id:
-    kpis_tmp = load_kpis()
-    for kpi_id in kpis_tmp.keys():
-        key = f"kpi_{prev_review}_{kpi_id}"
-        if key in st.session_state:
-            st.session_state.pop(key)
-    st.session_state["_prev_review_id"] = review_id
-
-# ---------------- KPI Inputs ----------------
 kpis = load_kpis()
-existing = get_kpi_inputs(review_id)  # dict(kpi_id -> value)
+existing = get_kpi_inputs(review_id) or {}
 
 st.subheader("Enter KPI Values")
 
-with st.form("kpi_form", clear_on_submit=False):
-
+with st.form(f"kpi_form_{review_id}", clear_on_submit=False):
     inputs = {}
-
-    for kpi_id, cfg in kpis.items():
-
-        label = f"{cfg['name']} ({kpi_id})"
-
-        default = existing.get(kpi_id, 0.0)
+    for kpi_id, config in kpis.items():
+        label = f"{config.get('name', kpi_id)} ({kpi_id})"
+        raw_default = existing.get(kpi_id)
         try:
-            default = float(default)
-        except Exception:
-            default = 0.0
+            default = float(raw_default) if raw_default is not None else None
+            if default is not None and not math.isfinite(default):
+                default = None
+        except (TypeError, ValueError):
+            default = None
 
-        # Stable widget key per review + kpi
+        minimum = config.get("min_value")
+        maximum = config.get("max_value")
         widget_key = f"kpi_{review_id}_{kpi_id}"
-
-        val = st.number_input(
+        inputs[kpi_id] = st.number_input(
             label,
+            min_value=float(minimum) if minimum is not None else None,
+            max_value=float(maximum) if maximum is not None else None,
             value=default,
-            key=widget_key
+            step=0.01,
+            format="%.2f",
+            placeholder="Not supplied — enter a value",
+            key=widget_key,
         )
-
-        inputs[kpi_id] = val
 
     submitted = st.form_submit_button("Save KPI Data")
 
-    if submitted:
-        for k, v in inputs.items():
-            save_kpi_value(review_id, k, v)
+if submitted:
+    saved_count = 0
+    skipped_count = 0
+    for kpi_id, value in inputs.items():
+        if value is None:
+            skipped_count += 1
+            continue
+        save_kpi_value(review_id, kpi_id, float(value))
+        saved_count += 1
 
-        # flash + rerun (message will show after rerun)
-        st.session_state["_kpi_flash_saved"] = True
-        st.rerun()
+    st.session_state["_kpi_flash_saved"] = True
+    if skipped_count:
+        st.info(f"Saved {saved_count} supplied KPI value(s). {skipped_count} blank field(s) were left unchanged and were not converted to zero.")
+    st.rerun()
 
 render_footer()

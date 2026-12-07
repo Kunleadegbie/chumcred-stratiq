@@ -1,455 +1,470 @@
-# ==================================================
-# pages/11_Financial_Analyzer.py — Financial Analyzer
-# ==================================================
+# pages/11_Financial_Analyzer.py — Financial Analyzer (Executive Reporting V2.1)
 
+from __future__ import annotations
+
+import math
 import os
+
+import matplotlib.pyplot as plt
 import streamlit as st
 
-from core.financial_engine import analyze_financials
 from core.excel_parser import parse_financial_excel
+from core.financial_engine import analyze_financials, derive_financial_kpis
 from core.finance_advisor import generate_finance_insights
 from core.finance_alerts import generate_finance_alerts
-
 from db.repository import (
+    get_kpi_inputs,
+    load_financial_raw,
+    save_ai_report,
     save_financial_kpis,
     save_financial_raw,
-    load_financial_raw,
-    save_ai_report
+    save_kpi_value,
 )
-
+from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
 from components.sidebar import render_sidebar
 from components.styling import apply_talentiq_sidebar_style
-from components.finance_charts import *
-
-
-# ==================================================
-# PAGE CONFIG
-# ==================================================
-
-st.set_page_config(
-    page_title="Financial Analyzer",
-    layout="wide"
+from components.finance_charts import (
+    plot_cashflow,
+    plot_current_ratio,
+    plot_debt_ratio,
+    plot_ebitda_margin,
+    plot_profit,
+    plot_revenue,
 )
 
+st.set_page_config(page_title="Financial Analyzer", layout="wide")
 
-# ==================================================
-# AUTH GUARD
-# ==================================================
-
+# Authentication and the existing sidebar permissions remain authoritative.
 if "user" not in st.session_state:
     st.switch_page("pages/Login.py")
     st.stop()
 
+user = st.session_state.get("user") or {}
+role = str(user.get("role") or "").strip()
+allowed_paths = [path for _label, path in NAVIGATION_ROLE_PAGES.get(role, [])]
+if "pages/11_Financial_Analyzer.py" not in allowed_paths:
+    st.error("Access denied. Your account is not authorised to use the Financial Analyzer.")
+    st.stop()
+
 if "active_review" not in st.session_state:
-    st.warning("Create a review first.")
+    st.warning("Create or select a review before using the Financial Analyzer.")
     st.switch_page("pages/2_New_Review.py")
     st.stop()
 
+review_id = int(st.session_state["active_review"])
 
-# ==================================================
-# SESSION INIT (PERSISTENCE)
-# ==================================================
-
-if "fin_excel" not in st.session_state:
-
-    saved = load_financial_raw(st.session_state["active_review"])
-
-    if saved:
-        st.session_state["fin_excel"] = saved
-    else:
-        st.session_state["fin_excel"] = {}
-
-if "finance_results" not in st.session_state:
+# Reload review-specific data whenever the active review changes. Widget keys
+# are also review-specific so one company's values cannot bleed into another.
+if st.session_state.get("_fin_excel_review_id") != review_id:
+    saved = load_financial_raw(review_id) or {}
+    st.session_state["fin_excel"] = saved if isinstance(saved, dict) else {}
+    st.session_state["_fin_excel_review_id"] = review_id
     st.session_state["finance_results"] = None
-
-if "finance_insights" not in st.session_state:
+    st.session_state["finance_data"] = None
     st.session_state["finance_insights"] = []
-
-if "finance_alerts" not in st.session_state:
     st.session_state["finance_alerts"] = []
+    st.session_state["finance_ai_status"] = "not_run"
 
-
-# ==================================================
-# UI SETUP
-# ==================================================
+financial_raw = st.session_state.get("fin_excel") or {}
+saved_kpis = get_kpi_inputs(review_id) or {}
 
 apply_talentiq_sidebar_style()
 render_sidebar()
-
-st.title("📊 Financial Analyzer (3-Year Trend)")
-
-
-# ==================================================
-# PATHS
-# ==================================================
+st.title("📊 Financial Analyzer — Three-Year Financial Intelligence")
+st.caption(f"Active assessment: Review #{review_id}")
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-TEMPLATE_PATH = os.path.join(
-    BASE_DIR,
-    "data",
-    "templates",
-    "financial_template.xlsx"
-)
+TEMPLATE_PATH = os.path.join(BASE_DIR, "data", "templates", "financial_template.xlsx")
 
 
-# ==================================================
-# SAFE GETTER
-# ==================================================
-
-def get_val(key, idx=None, default=0.0):
-
-    data = st.session_state.get("fin_excel", {})
-
+def _as_number(value):
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        if idx is None:
-            return float(data.get(key, default))
-
-        return float(data.get(key, [default])[idx])
-    except Exception:
-        return float(default)
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
 
 
-# ==================================================
-# DOWNLOAD TEMPLATE
-# ==================================================
+def _raw_value(key, index=None):
+    value = financial_raw.get(key)
+    if index is not None:
+        if not isinstance(value, (list, tuple)) or len(value) <= index:
+            return None
+        value = value[index]
+    return _as_number(value)
 
-st.subheader("📥 Excel Template")
 
+def _manual_default(kpi_id, raw_key):
+    # Existing KPI Input records take precedence over legacy financial_raw
+    # placeholders. A legacy zero without a corresponding KPI record is
+    # treated as ambiguous because older versions wrote default zeroes.
+    if kpi_id in saved_kpis and saved_kpis.get(kpi_id) is not None:
+        return _as_number(saved_kpis.get(kpi_id))
+    legacy = _raw_value(raw_key)
+    if legacy not in (None, 0.0):
+        return legacy
+    return None
+
+
+def _seed_series_widgets(series_key, values):
+    values = list(values or [])
+    for index, suffix in enumerate(("y2", "y1", "current")):
+        key = f"fin_{review_id}_{series_key}_{suffix}"
+        if index < len(values):
+            st.session_state[key] = _as_number(values[index])
+
+
+def _merge_financial_inputs(existing, entered):
+    """Update only supplied statement values; blanks never erase stored data."""
+    merged = dict(existing or {})
+    for series_key in ("rev", "ebitda", "profit"):
+        raw_previous = merged.get(series_key)
+        previous = list(raw_previous) if isinstance(raw_previous, (list, tuple)) else []
+        previous = (previous + [None, None, None])[:3]
+        current = entered.get(series_key) or [None, None, None]
+        for index, value in enumerate((list(current) + [None, None, None])[:3]):
+            if value is not None:
+                previous[index] = value
+        merged[series_key] = previous
+
+    for key in (
+        "assets", "equity", "current_assets", "current_liabilities",
+        "debt", "ocf", "capex",
+    ):
+        if entered.get(key) is not None:
+            merged[key] = entered[key]
+    for key in ("currency_code", "amount_scale"):
+        if entered.get(key):
+            merged[key] = str(entered[key])
+
+    # Preserve the saved KPI Input values; financial analysis does not update
+    # customer, operations or people KPIs.
+    for kpi_id, raw_key in (
+        ("CUST_CHURN", "cust_churn"),
+        ("OPS_COST_RATIO", "ops_cost_ratio"),
+        ("PEOPLE_ATTRITION", "people_attrition"),
+    ):
+        value = _as_number(saved_kpis.get(kpi_id)) if kpi_id in saved_kpis else None
+        if value is None:
+            value = _as_number(merged.get(raw_key))
+            if value == 0.0:
+                value = None
+        merged[raw_key] = value
+
+    merged["schema_version"] = 2
+    return merged
+
+
+def _render_chart(fig):
+    st.pyplot(fig, clear_figure=True)
+    plt.close(fig)
+
+
+# Excel template download.
+st.subheader("📥 Financial Statement Template")
 if os.path.exists(TEMPLATE_PATH):
-
-    with open(TEMPLATE_PATH, "rb") as f:
-
+    with open(TEMPLATE_PATH, "rb") as template_file:
         st.download_button(
             "Download Financial Template",
-            f,
+            template_file,
             file_name="financial_template.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-
 else:
-    st.error("Financial template not found. Contact Admin.")
+    st.warning("Financial template is unavailable. Contact the administrator.")
 
-
-# ==================================================
-# EXCEL UPLOAD
-# ==================================================
-
+# Excel upload. Manual KPIs are sourced from the saved assessment, never reset
+# to zero by an Excel import.
 st.subheader("📤 Upload Completed Template")
-
-uploaded = st.file_uploader(
-    "Upload Excel File",
-    type=["xlsx"]
-)
-
-if uploaded:
-
+uploaded = st.file_uploader("Upload Excel File", type=["xlsx"], key=f"financial_upload_{review_id}")
+if uploaded is not None:
     try:
-
         parsed = parse_financial_excel(uploaded)
-        st.success("Template validated successfully.")
-
         rev = parsed["Income_Statement"]
         bs = parsed["Balance_Sheet"]
         cf = parsed["Cash_Flow"]
-
-        data = {
-
-            "rev": [
-                rev["Revenue"][0],
-                rev["Revenue"][1],
-                rev["Revenue"][2]
-            ],
-
-            "ebitda": [
-                rev["EBITDA"][0],
-                rev["EBITDA"][1],
-                rev["EBITDA"][2]
-            ],
-
-            "profit": [
-                rev["Net Profit"][0],
-                rev["Net Profit"][1],
-                rev["Net Profit"][2]
-            ],
-
+        uploaded_data = {
+            "rev": [rev["Revenue"][0], rev["Revenue"][1], rev["Revenue"][2]],
+            "ebitda": [rev["EBITDA"][0], rev["EBITDA"][1], rev["EBITDA"][2]],
+            "profit": [rev["Net Profit"][0], rev["Net Profit"][1], rev["Net Profit"][2]],
             "assets": bs["Total Assets"][0],
             "equity": bs["Equity"][0],
-
             "current_assets": bs["Current Assets"][0],
             "current_liabilities": bs["Current Liabilities"][0],
-
             "debt": bs["Total Debt"][0],
-
             "ocf": cf["Operating Cash Flow"][0],
             "capex": cf["CAPEX"][0],
-
-            # manual KPI placeholders saved for reload (if user sets them later)
-            "cust_churn": float(st.session_state.get("fin_excel", {}).get("cust_churn", 0.0) or 0.0),
-            "ops_cost_ratio": float(st.session_state.get("fin_excel", {}).get("ops_cost_ratio", 0.0) or 0.0),
-            "people_attrition": float(st.session_state.get("fin_excel", {}).get("people_attrition", 0.0) or 0.0),
         }
+        merged = _merge_financial_inputs(financial_raw, uploaded_data)
+        save_financial_raw(review_id, merged)
+        st.session_state["fin_excel"] = merged
+        _seed_series_widgets("rev", merged.get("rev"))
+        _seed_series_widgets("ebitda", merged.get("ebitda"))
+        _seed_series_widgets("profit", merged.get("profit"))
+        for key in ("assets", "equity", "current_assets", "current_liabilities", "debt", "ocf", "capex"):
+            st.session_state[f"fin_{review_id}_{key}"] = _as_number(merged.get(key))
+        st.success("Financial statement data loaded. Existing manual KPI assessment values were preserved.")
+        st.rerun()
+    except Exception as exc:
+        st.error(f"The Excel template could not be loaded: {exc}")
 
-        # Save permanently for reload/navigation
-        save_financial_raw(
-            st.session_state["active_review"],
-            data
-        )
+st.divider()
+st.subheader("Financial Reporting Basis")
+currency_options = ["Not specified", "NGN", "USD", "GHS", "GBP", "EUR", "Other"]
+scale_options = ["Not specified", "Units", "Thousands", "Millions", "Billions"]
+saved_currency = str(financial_raw.get("currency_code") or "Not specified")
+saved_scale = str(financial_raw.get("amount_scale") or "Not specified")
+currency_index = currency_options.index(saved_currency) if saved_currency in currency_options else 0
+scale_index = scale_options.index(saved_scale) if saved_scale in scale_options else 0
+basis_col1, basis_col2 = st.columns(2)
+with basis_col1:
+    currency_code = st.selectbox(
+        "Statement currency",
+        currency_options,
+        index=currency_index,
+        key=f"fin_{review_id}_currency_code",
+        help="Select the currency shown in the source financial statements. StratIQ will not infer it from company location.",
+    )
+with basis_col2:
+    amount_scale = st.selectbox(
+        "Amount scale",
+        scale_options,
+        index=scale_index,
+        key=f"fin_{review_id}_amount_scale",
+        help="Select whether the figures are units, thousands, millions or billions. The report will disclose this basis.",
+    )
+if currency_code == "Not specified" or amount_scale == "Not specified":
+    st.info("Currency and/or amount scale has not been confirmed. The executive report will not assume NGN or another unit.")
 
-        st.session_state["fin_excel"] = data
-
-    except Exception as e:
-        st.error(str(e))
-
-
-# ==================================================
-# INCOME STATEMENT
-# ==================================================
-
-st.subheader("Income Statement (3 Years)")
-
+st.subheader("Income Statement — Three Years")
 c1, c2, c3 = st.columns(3)
 
 with c1:
-    rev_y2 = st.number_input("Revenue (Y-2)", 0.0, value=get_val("rev", 0))
-    ebitda_y2 = st.number_input("EBITDA (Y-2)", 0.0, value=get_val("ebitda", 0))
-    profit_y2 = st.number_input("Net Profit (Y-2)", 0.0, value=get_val("profit", 0))
-
+    rev_y2 = st.number_input("Revenue (Y-2)", value=_raw_value("rev", 0), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_rev_y2")
+    ebitda_y2 = st.number_input("EBITDA (Y-2)", value=_raw_value("ebitda", 0), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_ebitda_y2")
+    profit_y2 = st.number_input("Net Profit (Y-2)", value=_raw_value("profit", 0), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_profit_y2")
 with c2:
-    rev_y1 = st.number_input("Revenue (Y-1)", 0.0, value=get_val("rev", 1))
-    ebitda_y1 = st.number_input("EBITDA (Y-1)", 0.0, value=get_val("ebitda", 1))
-    profit_y1 = st.number_input("Net Profit (Y-1)", 0.0, value=get_val("profit", 1))
-
+    rev_y1 = st.number_input("Revenue (Y-1)", value=_raw_value("rev", 1), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_rev_y1")
+    ebitda_y1 = st.number_input("EBITDA (Y-1)", value=_raw_value("ebitda", 1), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_ebitda_y1")
+    profit_y1 = st.number_input("Net Profit (Y-1)", value=_raw_value("profit", 1), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_profit_y1")
 with c3:
-    rev_y = st.number_input("Revenue (Y)", 0.0, value=get_val("rev", 2))
-    ebitda_y = st.number_input("EBITDA (Y)", 0.0, value=get_val("ebitda", 2))
-    profit_y = st.number_input("Net Profit (Y)", 0.0, value=get_val("profit", 2))
-
-
-# ==================================================
-# BALANCE SHEET
-# ==================================================
+    rev_y = st.number_input("Revenue (Current year)", value=_raw_value("rev", 2), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_rev_current")
+    ebitda_y = st.number_input("EBITDA (Current year)", value=_raw_value("ebitda", 2), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_ebitda_current")
+    profit_y = st.number_input("Net Profit (Current year)", value=_raw_value("profit", 2), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_profit_current")
 
 st.subheader("Balance Sheet")
-
 b1, b2, b3 = st.columns(3)
-
 with b1:
-    assets = st.number_input("Total Assets", 0.0, value=get_val("assets"))
-    equity = st.number_input("Equity", 0.0, value=get_val("equity"))
-
+    assets = st.number_input("Total Assets", value=_raw_value("assets"), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_assets")
+    equity = st.number_input("Equity", value=_raw_value("equity"), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_equity")
 with b2:
-    current_assets = st.number_input("Current Assets", 0.0, value=get_val("current_assets"))
-    current_liabilities = st.number_input("Current Liabilities", 0.0, value=get_val("current_liabilities"))
-
+    current_assets = st.number_input("Current Assets", value=_raw_value("current_assets"), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_current_assets")
+    current_liabilities = st.number_input("Current Liabilities", value=_raw_value("current_liabilities"), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_current_liabilities")
 with b3:
-    debt = st.number_input("Total Debt", 0.0, value=get_val("debt"))
-
-
-# ==================================================
-# CASH FLOW
-# ==================================================
+    debt = st.number_input("Total Debt", value=_raw_value("debt"), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_debt")
 
 st.subheader("Cash Flow")
-
 cf1, cf2 = st.columns(2)
-
 with cf1:
-    ocf = st.number_input("Operating Cash Flow", 0.0, value=get_val("ocf"))
-
+    ocf = st.number_input("Operating Cash Flow", value=_raw_value("ocf"), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_ocf")
 with cf2:
-    capex = st.number_input("CAPEX", 0.0, value=get_val("capex"))
+    capex = st.number_input("Capital Expenditure (CAPEX)", value=_raw_value("capex"), placeholder="Enter amount", step=0.01, format="%.2f", key=f"fin_{review_id}_capex")
 
-
-# ==================================================
-# OTHER KPI INPUTS (MANUAL)
-# ==================================================
-
-st.subheader("Other KPI Inputs (Manual)")
-
+st.subheader("Other KPI Inputs — Loaded from the Saved Assessment")
+st.caption("These three indicators belong to the KPI assessment. Financial analysis will not overwrite them. Use the separate save button below only when you intentionally want to update them.")
 m1, m2, m3 = st.columns(3)
-
 with m1:
-    cust_churn = st.number_input(
-        "Customer Churn Rate (%)",
-        0.0,
-        value=float(st.session_state.get("fin_excel", {}).get("cust_churn", 0.0) or 0.0)
-    )
-
+    cust_churn = st.number_input("Customer Churn Rate (%)", min_value=0.0, value=_manual_default("CUST_CHURN", "cust_churn"), placeholder="Not supplied", step=0.01, format="%.2f", key=f"fin_{review_id}_manual_cust_churn")
 with m2:
-    ops_cost_ratio = st.number_input(
-        "Operating Cost Ratio (%)",
-        0.0,
-        value=float(st.session_state.get("fin_excel", {}).get("ops_cost_ratio", 0.0) or 0.0)
-    )
-
+    ops_cost_ratio = st.number_input("Operating Cost Ratio (%)", min_value=0.0, value=_manual_default("OPS_COST_RATIO", "ops_cost_ratio"), placeholder="Not supplied", step=0.01, format="%.2f", key=f"fin_{review_id}_manual_ops_cost_ratio")
 with m3:
-    people_attrition = st.number_input(
-        "Employee Attrition Rate (%)",
-        0.0,
-        value=float(st.session_state.get("fin_excel", {}).get("people_attrition", 0.0) or 0.0)
+    people_attrition = st.number_input("Employee Attrition Rate (%)", min_value=0.0, value=_manual_default("PEOPLE_ATTRITION", "people_attrition"), placeholder="Not supplied", step=0.01, format="%.2f", key=f"fin_{review_id}_manual_people_attrition")
+
+legacy_zero_manuals = [
+    label for kpi_id, raw_key, label in (
+        ("CUST_CHURN", "cust_churn", "Customer churn"),
+        ("OPS_COST_RATIO", "ops_cost_ratio", "Operating cost ratio"),
+        ("PEOPLE_ATTRITION", "people_attrition", "Employee attrition"),
     )
+    if kpi_id not in saved_kpis and _raw_value(raw_key) == 0.0
+]
+if legacy_zero_manuals:
+    st.info("A legacy financial payload contains zero placeholders for " + ", ".join(legacy_zero_manuals) + ". These are not assumed to be genuine zero values; confirm the actual figures in KPI Data Input.")
 
-
-# ==================================================
-# ANALYZE
-# ==================================================
+if st.button("💾 Save Manual KPI Values", key=f"save_manual_kpis_{review_id}"):
+    manual_values = {
+        "CUST_CHURN": cust_churn,
+        "OPS_COST_RATIO": ops_cost_ratio,
+        "PEOPLE_ATTRITION": people_attrition,
+    }
+    saved_count = 0
+    for kpi_id, value in manual_values.items():
+        if value is not None:
+            save_kpi_value(review_id, kpi_id, float(value))
+            saved_count += 1
+    if saved_count:
+        updated_raw = dict(st.session_state.get("fin_excel") or {})
+        updated_raw.update({
+            "cust_churn": _as_number(cust_churn),
+            "ops_cost_ratio": _as_number(ops_cost_ratio),
+            "people_attrition": _as_number(people_attrition),
+            "currency_code": currency_code,
+            "amount_scale": amount_scale,
+            "schema_version": 2,
+        })
+        save_financial_raw(review_id, updated_raw)
+        st.session_state["fin_excel"] = updated_raw
+        st.success(f"Saved {saved_count} explicitly supplied manual KPI value(s). Blank fields were not changed.")
+        st.rerun()
+    else:
+        st.warning("No manual KPI values were supplied. Nothing was changed.")
 
 st.divider()
-
-def _safe_pct(numer: float, denom: float) -> float:
-    try:
-        denom = float(denom)
-        if denom == 0:
-            return 0.0
-        return (float(numer) / denom) * 100.0
-    except Exception:
-        return 0.0
-
-
-if st.button("📈 Analyze Financials"):
-
-    data = {
-
+if st.button("📈 Analyze Financials", key=f"analyze_financials_{review_id}"):
+    entered = {
         "rev": [rev_y2, rev_y1, rev_y],
         "ebitda": [ebitda_y2, ebitda_y1, ebitda_y],
         "profit": [profit_y2, profit_y1, profit_y],
-
         "assets": assets,
         "equity": equity,
-
         "current_assets": current_assets,
         "current_liabilities": current_liabilities,
-
         "debt": debt,
-
         "ocf": ocf,
         "capex": capex,
-
-        # manual KPIs saved too
-        "cust_churn": cust_churn,
-        "ops_cost_ratio": ops_cost_ratio,
-        "people_attrition": people_attrition
+        "currency_code": currency_code,
+        "amount_scale": amount_scale,
     }
+    analysis_data = _merge_financial_inputs(financial_raw, entered)
+    results = analyze_financials(analysis_data)
 
-    # Save raw permanently (reload persistence)
-    save_financial_raw(
-        st.session_state["active_review"],
-        data
-    )
-    st.session_state["fin_excel"] = data
+    # Require a complete three-year income statement before updating the two
+    # derived assessment KPIs. Partial financial data can still be previewed.
+    income_complete = all(value is not None for value in (analysis_data.get("rev") or []) + (analysis_data.get("ebitda") or []) + (analysis_data.get("profit") or []))
+    if not income_complete:
+        st.warning("The three-year revenue, EBITDA and net-profit series is incomplete. Available indicators are shown, but derived Financial KPI values will not be overwritten.")
 
-    results = analyze_financials(data)
+    save_financial_raw(review_id, analysis_data)
+    st.session_state["fin_excel"] = analysis_data
 
-    if not results:
-        st.error("Financial analysis failed.")
-        st.stop()
+    kpi_payload = derive_financial_kpis(results) if income_complete else {}
+    if kpi_payload:
+        # Only derived Financial KPIs are saved here. Customer, Operations and
+        # People values are never passed to save_financial_kpis.
+        save_financial_kpis(review_id, kpi_payload)
 
-    # ==================================================
-    # KPI Mapping (MATCHES kpi_definitions.json)
-    # ==================================================
-    # FIN_REV_GROWTH: Revenue Growth (YoY) using last 2 years (Y vs Y-1)
-    rev_growth_yoy = _safe_pct((rev_y - rev_y1), rev_y1)
-
-    # FIN_PROFIT_MARGIN: Profit Margin (%) on latest year
-    profit_margin = _safe_pct(profit_y, rev_y)
-
-    kpi_payload = {
-        "FIN_REV_GROWTH": round(rev_growth_yoy, 2),
-        "FIN_PROFIT_MARGIN": round(profit_margin, 2),
-        "CUST_CHURN": round(float(cust_churn or 0.0), 2),
-        "OPS_COST_RATIO": round(float(ops_cost_ratio or 0.0), 2),
-        "PEOPLE_ATTRITION": round(float(people_attrition or 0.0), 2),
-    }
-
-    # Save KPIs to DB (so Data Input shows them)
-    save_financial_kpis(
-        st.session_state["active_review"],
-        kpi_payload
-    )
-
-    # Save AI Insights/Alerts to DB for Board Report PDF
-    insights = generate_finance_insights(results) or []
-    alerts = generate_finance_alerts(results) or []
-
+    advisor = generate_finance_insights(results, allow_ai=income_complete)
+    alerts = generate_finance_alerts(results)
     save_ai_report(
-        st.session_state["active_review"],
+        review_id,
         "financial_analyzer",
-        {"insights": insights, "alerts": alerts}
+        {
+            "insights": advisor.get("insights", []),
+            "rule_insights": advisor.get("rule_insights", []),
+            "ai_analysis": advisor.get("ai_analysis"),
+            "ai_status": advisor.get("ai_status", "unavailable"),
+            "alerts": alerts,
+            "data_quality_warnings": results.get("data_quality_warnings", []),
+            "metrics": results.get("metrics", {}),
+        },
     )
 
-    # Save for UI
-    st.session_state["finance_results"] = kpi_payload
-    st.session_state["finance_insights"] = insights
+    st.session_state["finance_results"] = results
+    st.session_state["finance_data"] = analysis_data
+    st.session_state["finance_kpi_payload"] = kpi_payload
+    st.session_state["finance_insights"] = advisor.get("insights", [])
     st.session_state["finance_alerts"] = alerts
+    st.session_state["finance_ai_status"] = advisor.get("ai_status", "unavailable")
+    st.success("Financial analysis completed. Derived financial KPIs and the validated commentary payload have been saved without overwriting manual KPIs.")
 
-    st.success("✅ Financial KPIs calculated and saved")
-
-
-# ==================================================
-# RESULTS
-# ==================================================
-
-if st.session_state.get("finance_results"):
-
-    st.subheader("📌 Calculated KPIs (Saved to Data Input)")
-
-    kpis = st.session_state["finance_results"]
-    for k, v in kpis.items():
-        st.metric(k, v)
-
-    # ---------------- Charts ----------------
-    st.subheader("📊 Board Financial Charts")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.pyplot(plot_revenue([rev_y2, rev_y1, rev_y]))
-        st.pyplot(plot_profit([profit_y2, profit_y1, profit_y]))
-
-    with col2:
-        st.pyplot(plot_ebitda_margin(
-            [rev_y2, rev_y1, rev_y],
-            [ebitda_y2, ebitda_y1, ebitda_y]
-        ))
-        st.pyplot(plot_debt_ratio(debt, assets))
-
-    col3, col4 = st.columns(2)
-    with col3:
-        st.pyplot(plot_current_ratio(current_assets, current_liabilities))
-    with col4:
-        st.pyplot(plot_cashflow(ocf, capex))
-
-    # ---------------- AI Advisor ----------------
-    st.subheader("🤖 AI Financial Advisor")
-    for msg in (st.session_state.get("finance_insights") or []):
-        st.info(msg)
-
-    # ---------------- Alerts ----------------
-    st.subheader("🚨 Risk Alerts")
-
-    if not st.session_state.get("finance_alerts"):
-        st.success("No critical financial risks detected.")
-
-    for level, msg in (st.session_state.get("finance_alerts") or []):
-        if level == "CRITICAL":
-            st.error(msg)
-        elif level == "HIGH":
-            st.warning(msg)
+# Results and charts are shown from the last completed analysis.
+results = st.session_state.get("finance_results")
+analysis_data = st.session_state.get("finance_data") or st.session_state.get("fin_excel") or {}
+if results:
+    st.subheader("📌 Calculated Financial Indicators")
+    metrics = results.get("metrics") or results
+    display_metrics = [
+        ("Revenue growth — earlier period", "rev_growth_y1", "percent"),
+        ("Revenue growth — latest period", "rev_growth_y2", "percent"),
+        ("Revenue CAGR", "rev_cagr", "percent"),
+        ("EBITDA margin", "ebitda_margin", "percent"),
+        ("Net profit margin", "net_margin", "percent"),
+        ("Return on assets", "roa", "percent"),
+        ("Return on equity", "roe", "percent"),
+        ("Current ratio", "current_ratio", "multiple"),
+        ("Debt-to-assets ratio", "debt_ratio", "percent"),
+        ("Free cash flow (source units)", "free_cash_flow", "number"),
+    ]
+    metric_columns = st.columns(3)
+    for index, (label, key, kind) in enumerate(display_metrics):
+        value = metrics.get(key)
+        if value is None:
+            display = "Not available"
+        elif kind == "percent":
+            display = f"{value * 100.0:,.2f}%"
+        elif kind == "multiple":
+            display = f"{value:,.2f}x"
         else:
-            st.info(msg)
+            display = f"{value:,.2f}"
+        with metric_columns[index % 3]:
+            st.metric(label, display)
 
+    warnings = results.get("data_quality_warnings") or []
+    if warnings:
+        st.subheader("⚠️ Financial Data-Quality and Reconciliation Warnings")
+        for warning in warnings:
+            st.warning(warning)
+    missing_fields = results.get("missing_fields") or []
+    if missing_fields:
+        st.caption("Information not supplied: " + "; ".join(missing_fields))
 
-# ==================================================
-# SEND TO KPI
-# ==================================================
+    st.subheader("📊 Financial Trend Charts")
+    rev = analysis_data.get("rev") or []
+    ebitda = analysis_data.get("ebitda") or []
+    profit = analysis_data.get("profit") or []
+    chart_columns = st.columns(2)
+    if len(rev) >= 3 and all(value is not None for value in rev[:3]):
+        with chart_columns[0]:
+            _render_chart(plot_revenue(rev[:3]))
+    if len(profit) >= 3 and all(value is not None for value in profit[:3]):
+        with chart_columns[1]:
+            _render_chart(plot_profit(profit[:3]))
+    if len(rev) >= 3 and len(ebitda) >= 3 and all(value is not None for value in rev[:3] + ebitda[:3]) and all(value != 0 for value in rev[:3]):
+        with chart_columns[0]:
+            _render_chart(plot_ebitda_margin(rev[:3], ebitda[:3]))
+    if analysis_data.get("assets") not in (None, 0) and analysis_data.get("debt") is not None:
+        with chart_columns[1]:
+            _render_chart(plot_debt_ratio(analysis_data["debt"], analysis_data["assets"]))
+    if analysis_data.get("current_assets") is not None and analysis_data.get("current_liabilities") not in (None, 0):
+        with chart_columns[0]:
+            _render_chart(plot_current_ratio(analysis_data["current_assets"], analysis_data["current_liabilities"]))
+    if analysis_data.get("ocf") is not None and analysis_data.get("capex") is not None:
+        with chart_columns[1]:
+            _render_chart(plot_cashflow(analysis_data["ocf"], analysis_data["capex"]))
+
+    st.subheader("🤖 Financial Advisor")
+    ai_status = st.session_state.get("finance_ai_status", "not_run")
+    if ai_status == "generated":
+        st.success("AI commentary generated successfully. Rule-based findings remain separately identified.")
+    else:
+        st.info("AI commentary is unavailable or has not been generated. The report retains rule-based findings and data-quality warnings.")
+    for message in (st.session_state.get("finance_insights") or []):
+        st.info(message)
+
+    st.subheader("🚨 Financial Risk Alerts")
+    alerts = st.session_state.get("finance_alerts") or []
+    if not alerts:
+        st.success("No configured financial risk alerts were triggered. This does not, by itself, establish that the company is risk-free.")
+    for level, message in alerts:
+        if level == "CRITICAL":
+            st.error(message)
+        elif level == "HIGH":
+            st.warning(message)
+        else:
+            st.info(f"{level}: {message}")
 
 st.divider()
-
-if st.button("➡️ Send to KPI Input"):
-
-    if not st.session_state.get("finance_results"):
-        st.error("Run financial analysis first.")
-        st.stop()
-
+if st.button("➡️ Open KPI Data Input", key=f"open_kpi_input_{review_id}"):
     st.switch_page("pages/3_Data_Input.py")

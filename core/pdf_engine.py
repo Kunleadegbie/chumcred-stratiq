@@ -47,6 +47,8 @@ from db.repository import (
     load_ai_report,
     load_financial_raw,
 )
+from core.scoring_engine import compute_scorecard, score_value as _central_score_value
+from core.financial_engine import analyze_financials
 
 try:
     from core.kpi_registry import load_kpis
@@ -120,9 +122,13 @@ def _fmt_percent(value: Any, decimals: int = 2) -> str:
     return "Not available" if number is None else f"{number:,.{decimals}f}%"
 
 
-def _fmt_money(value: Any, decimals: int = 2) -> str:
+def _fmt_money(value: Any, decimals: int = 2, currency_code: Optional[str] = None) -> str:
     number = _to_float(value)
-    return "Not available" if number is None else f"NGN {number:,.{decimals}f}"
+    if number is None:
+        return "Not available"
+    formatted = f"{number:,.{decimals}f}"
+    code = (currency_code or "").strip().upper()
+    return f"{code} {formatted}" if code and code not in {"NOT SPECIFIED", "OTHER"} else formatted
 
 
 def _plain(value: Any, default: str = "Not available") -> str:
@@ -205,15 +211,8 @@ def _load_score_summary(review_id: int) -> Dict[str, Any]:
 
 
 def _score_from_rules(value: Any, rules: Sequence[Dict[str, Any]]) -> Optional[float]:
-    number = _to_float(value)
-    if number is None:
-        return None
-    for rule in rules or []:
-        minimum = _to_float(rule.get("min")) if rule.get("min") is not None else None
-        maximum = _to_float(rule.get("max")) if rule.get("max") is not None else None
-        if (minimum is None or number >= minimum) and (maximum is None or number <= maximum):
-            return _to_float(rule.get("score"))
-    return 0.0
+    """Backward-compatible wrapper around the authoritative KPI score function."""
+    return _central_score_value(value, list(rules or []))
 
 
 def _load_kpi_definitions() -> Dict[str, Dict[str, Any]]:
@@ -226,23 +225,29 @@ def _load_kpi_definitions() -> Dict[str, Dict[str, Any]]:
     return {}
 
 
-def _normalise_ai_payload(payload: Any) -> Dict[str, List[Any]]:
+def _normalise_ai_payload(payload: Any) -> Dict[str, Any]:
     if isinstance(payload, str):
         try:
             payload = json.loads(payload)
         except Exception:
-            return {"insights": [payload], "alerts": []}
+            return {"insights": [payload], "alerts": [], "ai_status": "legacy_or_unknown", "ai_analysis": None, "data_quality_warnings": []}
     if not isinstance(payload, dict):
-        return {"insights": [], "alerts": []}
+        return {"insights": [], "alerts": [], "ai_status": "not_run", "ai_analysis": None, "data_quality_warnings": []}
     insights = payload.get("insights") or payload.get("findings") or []
     alerts = payload.get("alerts") or payload.get("risk_alerts") or []
+    warnings = payload.get("data_quality_warnings") or []
     if isinstance(insights, str):
         insights = [insights]
     if isinstance(alerts, str):
         alerts = [alerts]
+    if isinstance(warnings, str):
+        warnings = [warnings]
     return {
         "insights": list(insights) if isinstance(insights, (list, tuple)) else [],
         "alerts": list(alerts) if isinstance(alerts, (list, tuple)) else [],
+        "ai_status": str(payload.get("ai_status") or "legacy_or_unknown"),
+        "ai_analysis": payload.get("ai_analysis"),
+        "data_quality_warnings": list(warnings) if isinstance(warnings, (list, tuple)) else [],
     }
 
 
@@ -340,56 +345,8 @@ def _build_kpi_rows(
     inputs: Dict[str, Any],
     definitions: Dict[str, Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    rows: Dict[str, Dict[str, Any]] = {}
-
-    for item in score_rows or []:
-        if isinstance(item, dict):
-            kpi_id = item.get("kpi_id") or item.get("kpi")
-            raw_value = item.get("raw_value")
-            score = item.get("score")
-            pillar = item.get("pillar")
-        else:
-            continue
-        if not kpi_id:
-            continue
-        kpi_id = str(kpi_id)
-        cfg = definitions.get(kpi_id, {})
-        if raw_value is None and kpi_id in inputs:
-            raw_value = inputs.get(kpi_id)
-        score_value = _to_float(score)
-        if score_value is None:
-            score_value = _score_from_rules(raw_value, cfg.get("scoring_rules", []))
-        rows[kpi_id] = {
-            "kpi_id": kpi_id,
-            "name": cfg.get("name") or kpi_id,
-            "pillar": str(pillar or cfg.get("pillar") or "UNKNOWN").upper(),
-            "value": _to_float(raw_value),
-            "score": score_value,
-            "unit": cfg.get("unit") or "number",
-            "direction": cfg.get("direction") or "not specified",
-            "scoring_rules": cfg.get("scoring_rules") or [],
-        }
-
-    # If no score rows were saved, derive display-only scores from available inputs.
-    # This does not write to the database or change the Scoring Dashboard's results.
-    if not rows:
-        for kpi_id, cfg in definitions.items():
-            if kpi_id not in inputs:
-                continue
-            raw_value = _to_float(inputs.get(kpi_id))
-            score_value = _score_from_rules(raw_value, cfg.get("scoring_rules", []))
-            rows[str(kpi_id)] = {
-                "kpi_id": str(kpi_id),
-                "name": cfg.get("name") or str(kpi_id),
-                "pillar": str(cfg.get("pillar") or "UNKNOWN").upper(),
-                "value": raw_value,
-                "score": score_value,
-                "unit": cfg.get("unit") or "number",
-                "direction": cfg.get("direction") or "not specified",
-                "scoring_rules": cfg.get("scoring_rules") or [],
-            }
-
-    return sorted(rows.values(), key=lambda row: (row["pillar"], row["kpi_id"]))
+    """Backward-compatible wrapper; always delegates scoring to one engine."""
+    return compute_scorecard(inputs or {}, kpi_definitions=definitions or {})["kpi_rows"]
 
 
 def _derive_pillar_averages(kpi_rows: Sequence[Dict[str, Any]]) -> Dict[str, float]:
@@ -655,13 +612,14 @@ def _normalise_financial_data(raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         return {}
     result = dict(raw)
-
     aliases = {
         "rev": ("revenue", "total_revenue", "sales"),
         "ebitda": ("ebitda_amount", "operating_ebitda"),
         "profit": ("net_profit", "net_income", "profit_after_tax"),
         "assets": ("total_assets",),
         "equity": ("total_equity", "shareholders_equity"),
+        "current_assets": ("current_asset",),
+        "current_liabilities": ("current_liability",),
         "debt": ("total_debt", "borrowings"),
         "ocf": ("operating_cash_flow", "cash_from_operations"),
         "capex": ("capital_expenditure", "capital_expenditures"),
@@ -676,7 +634,7 @@ def _normalise_financial_data(raw: Any) -> Dict[str, Any]:
     for key in ("rev", "ebitda", "profit"):
         values = result.get(key)
         if isinstance(values, (list, tuple)):
-            result[key] = [_to_float(value) for value in values[:3]]
+            result[key] = [_to_float(value) for value in list(values)[:3]]
         elif values is not None:
             result[key] = [_to_float(values)]
 
@@ -686,86 +644,38 @@ def _normalise_financial_data(raw: Any) -> Dict[str, Any]:
     ):
         if key in result:
             result[key] = _to_float(result.get(key))
+
+    result["currency_code"] = str(result.get("currency_code") or "Not specified")
+    result["amount_scale"] = str(result.get("amount_scale") or "Not specified")
     return result
 
 
 def _financial_analysis(raw: Any) -> Dict[str, Any]:
     data = _normalise_financial_data(raw)
     if not data:
-        return {"available": False, "data": {}, "metrics": {}, "years": []}
+        return {
+            "available": False,
+            "data": {},
+            "metrics": {},
+            "observations": [],
+            "warnings": [],
+            "years": [],
+            "currency_code": "Not specified",
+            "amount_scale": "Not specified",
+        }
 
-    metrics: Dict[str, Optional[float]] = {}
-    rev = data.get("rev") if isinstance(data.get("rev"), list) else []
-    ebitda = data.get("ebitda") if isinstance(data.get("ebitda"), list) else []
-    profit = data.get("profit") if isinstance(data.get("profit"), list) else []
-
-    if len(rev) >= 3 and all(value is not None for value in rev[:3]):
-        r0, r1, r2 = rev[:3]
-        metrics["rev_growth_y1"] = ((r1 - r0) / r0) if r0 else None
-        metrics["rev_growth_y2"] = ((r2 - r1) / r1) if r1 else None
-        metrics["rev_cagr"] = ((r2 / r0) ** (1 / 2) - 1) if r0 and r2 >= 0 else None
-
-    if len(ebitda) >= 3 and len(rev) >= 3 and ebitda[2] is not None and rev[2]:
-        metrics["ebitda_margin"] = ebitda[2] / rev[2]
-    if len(profit) >= 3 and len(rev) >= 3 and profit[2] is not None and rev[2]:
-        metrics["net_margin"] = profit[2] / rev[2]
-
-    current_profit = profit[2] if len(profit) >= 3 else None
-    assets = data.get("assets")
-    equity = data.get("equity")
-    current_assets = data.get("current_assets")
-    current_liabilities = data.get("current_liabilities")
-    debt = data.get("debt")
-    ocf = data.get("ocf")
-    capex = data.get("capex")
-
-    if current_profit is not None and assets:
-        metrics["roa"] = current_profit / assets
-    if current_profit is not None and equity:
-        metrics["roe"] = current_profit / equity
-    if current_assets is not None and current_liabilities:
-        metrics["current_ratio"] = current_assets / current_liabilities
-    if debt is not None and assets:
-        metrics["debt_ratio"] = debt / assets
-    if ocf is not None and capex is not None:
-        metrics["free_cash_flow"] = ocf - capex
-
-    has_three_years = (
-        len(rev) >= 3 and len(ebitda) >= 3 and len(profit) >= 3
-        and all(value is not None for value in rev[:3])
-        and all(value is not None for value in ebitda[:3])
-        and all(value is not None for value in profit[:3])
-    )
-
-    observations = []
-    cagr = metrics.get("rev_cagr")
-    if cagr is not None:
-        pct = cagr * 100.0
-        if pct > 0:
-            observations.append(f"Revenue recorded an estimated two-year CAGR of {pct:.2f}%, indicating growth across the supplied periods. Management should test the durability and profitability of the growth drivers.")
-        elif pct < 0:
-            observations.append(f"Revenue recorded an estimated two-year CAGR of {pct:.2f}%, indicating contraction across the supplied periods. Management should decompose the movement by product, customer, region and channel.")
-        else:
-            observations.append("Revenue was broadly flat across the supplied periods. Management should identify the drivers of the lack of growth.")
-    if metrics.get("ebitda_margin") is not None:
-        observations.append(f"The latest-period EBITDA margin calculated from the supplied figures is {metrics['ebitda_margin'] * 100.0:.2f}%. Compare this with the company's approved plan, historical performance and a verified peer benchmark before drawing a performance conclusion.")
-    if metrics.get("net_margin") is not None:
-        observations.append(f"The latest-period net profit margin calculated from the supplied figures is {metrics['net_margin'] * 100.0:.2f}%. Review the contribution of operating costs, finance costs and tax to the result.")
-    if metrics.get("current_ratio") is not None:
-        observations.append(f"The calculated current ratio is {metrics['current_ratio']:.2f}x. Interpret this alongside working-capital timing, cash availability and the maturity profile of current liabilities.")
-    if metrics.get("debt_ratio") is not None:
-        observations.append(f"Debt represents {metrics['debt_ratio'] * 100.0:.2f}% of the supplied asset value. Review debt maturities, interest costs, covenants and cash-flow capacity before assessing leverage risk.")
-    if metrics.get("free_cash_flow") is not None:
-        fcf = metrics["free_cash_flow"]
-        direction = "positive" if fcf > 0 else ("negative" if fcf < 0 else "neutral")
-        observations.append(f"Calculated free cash flow is {direction} at {_fmt_money(fcf)} (operating cash flow less capital expenditure). Reconcile this result to the cash-flow statement and planned investment programme.")
-
+    analysis = analyze_financials(data)
+    metrics = analysis.get("metrics") or {}
     return {
-        "available": bool(data),
+        "available": bool(analysis.get("available")),
         "data": data,
         "metrics": metrics,
-        "observations": observations,
-        "years": ["Year -2", "Year -1", "Current year"] if has_three_years else [],
+        "observations": analysis.get("observations") or [],
+        "warnings": analysis.get("data_quality_warnings") or [],
+        "missing_fields": analysis.get("missing_fields") or [],
+        "years": ["Year -2", "Year -1", "Current year"] if analysis.get("has_three_years") else [],
+        "currency_code": data.get("currency_code") or "Not specified",
+        "amount_scale": data.get("amount_scale") or "Not specified",
     }
 
 
@@ -786,7 +696,7 @@ def _build_benchmark_rows(industry: str, pillar_avgs: Dict[str, float], bhi: Any
 
 
 def build_report_context(review_id: int) -> Dict[str, Any]:
-    """Load and interpret all saved information for one review."""
+    """Load one review and calculate its report from the authoritative engines."""
     review = get_review_by_id(int(review_id))
     if not review:
         raise ValueError("Review not found. Please select an existing company review.")
@@ -794,25 +704,41 @@ def build_report_context(review_id: int) -> Dict[str, Any]:
     company = _review_fields(review)
     definitions = _load_kpi_definitions()
     inputs = get_kpi_inputs(int(review_id)) or {}
-    score_rows = get_scores(int(review_id)) or []
-    kpi_rows = _build_kpi_rows(score_rows, inputs, definitions)
+    saved_score_rows = get_scores(int(review_id)) or []
+    scorecard = compute_scorecard(inputs, kpi_definitions=definitions)
+    kpi_rows = scorecard["kpi_rows"]
+    pillar_avgs = scorecard["pillar_scores"]
+    assessed_pillar_avgs = scorecard["assessed_pillar_scores"]
+    pillar_weights = scorecard["pillar_weights"]
+    pillar_status = scorecard["pillar_status"]
+    bhi = scorecard["bhi"]
 
     saved_summary = _load_score_summary(int(review_id))
-    pillar_avgs = saved_summary.get("pillar_averages") or _derive_pillar_averages(kpi_rows)
-    if not pillar_avgs:
-        pillar_avgs = _derive_pillar_averages(kpi_rows)
+    scoring_warnings = []
+    saved_bhi = saved_summary.get("bhi")
+    if saved_bhi is not None and bhi is not None and abs(saved_bhi - bhi) >= 0.005:
+        scoring_warnings.append(
+            f"The previously saved BHI ({saved_bhi:.2f}) differs from the current normalised weighted BHI ({bhi:.2f}). This report uses the authoritative recalculation from the current KPI inputs."
+        )
 
-    bhi = saved_summary.get("bhi")
-    if bhi is None:
-        bhi = round(sum(pillar_avgs.values()) / len(pillar_avgs), 2) if pillar_avgs else None
+    saved_score_map = {
+        str(row.get("kpi_id") or row.get("kpi")): _to_float(row.get("score"))
+        for row in saved_score_rows if isinstance(row, dict)
+    }
+    for row in kpi_rows:
+        previous_score = saved_score_map.get(row["kpi_id"])
+        current_score = _to_float(row.get("score"))
+        if previous_score is not None and current_score is not None and abs(previous_score - current_score) >= 0.005:
+            scoring_warnings.append(
+                f"The saved score for {row['kpi_id']} ({previous_score:.2f}) differs from the score recalculated under the current continuous scoring bands ({current_score:.2f})."
+            )
 
-    # Pull the same saved financial records that the Financial Analyzer writes.
     financial_raw = _load_financial_payload(int(review_id))
     financial_ai = _normalise_ai_payload(load_ai_report(int(review_id), "financial_analyzer") or {})
     financial = _financial_analysis(financial_raw)
 
     bhi_label, bhi_interpretation = _bhi_band(bhi)
-    scored_rows = [row for row in kpi_rows if _to_float(row.get("score")) is not None]
+    scored_rows = [row for row in kpi_rows if row.get("status") == "SCORED" and _to_float(row.get("score")) is not None]
     strong_rows = sorted(
         [row for row in scored_rows if (_to_float(row.get("score")) or 0) >= 4.0],
         key=lambda row: _to_float(row.get("score")) or 0,
@@ -827,15 +753,18 @@ def build_report_context(review_id: int) -> Dict[str, Any]:
     risks = _build_risk_register(kpi_rows)
     investigations = _build_investigation_agenda(kpi_rows)
     recommendations = _build_recommendations(kpi_rows)
-    benchmarks = _build_benchmark_rows(str(company.get("industry") or ""), pillar_avgs, bhi)
+    benchmarks = _build_benchmark_rows(str(company.get("industry") or ""), assessed_pillar_avgs, bhi)
 
-    expected_kpis = len(definitions)
-    coverage_pct = (len(scored_rows) / expected_kpis * 100.0) if expected_kpis else None
+    expected_kpis = scorecard["expected_kpi_count"]
+    kpi_coverage_pct = scorecard["kpi_coverage_pct"]
+    weighted_coverage_pct = scorecard["weighted_assessment_coverage_pct"]
+    unassessed_pillars = scorecard["unassessed_pillars"]
+    bhi_status = scorecard["bhi_status"]
 
     if not scored_rows:
         executive_summary = (
-            "No scored KPI records were available for this review. The report can show the company profile, "
-            "but a reliable Business Health assessment cannot be produced until KPI inputs are completed and scored."
+            "No valid scored KPI records were available for this review. The report can show the company profile, "
+            "but a reliable Business Health assessment cannot be produced until valid KPI inputs are supplied."
         )
     else:
         best_text = (
@@ -846,10 +775,23 @@ def build_report_context(review_id: int) -> Dict[str, Any]:
             f"The most material gaps are {', '.join(row['name'] for row in weak_rows[:3])}."
             if weak_rows else "No KPI scored 2.0/5.0 or below."
         )
+        if bhi_status == "PROVISIONAL":
+            outstanding_items = list(unassessed_pillars)
+            for pillar in scorecard["partially_assessed_pillars"]:
+                valid = scorecard["pillar_valid_kpi_counts"].get(pillar, 0)
+                expected = scorecard["pillar_expected_kpi_counts"].get(pillar, 0)
+                outstanding_items.append(f"{pillar} is partially assessed ({valid}/{expected} KPIs)")
+            outstanding = "; ".join(outstanding_items) or "one or more weighted assessment areas"
+            status_text = (
+                f"The BHI is provisional, with {weighted_coverage_pct:.1f}% weighted pillar coverage. "
+                f"Outstanding assessment: {outstanding}. Only fully assessed pillars contribute to the BHI; partial and unassessed pillars are excluded, not treated as zero performance."
+            )
+        else:
+            status_text = "All configured weighted pillars have assessment coverage."
         executive_summary = (
-            f"{company['company_name']} operates in the {company['industry']} sector and has a Business Health Index "
-            f"of {_fmt_num(bhi, 2)}/5.0, classified as {bhi_label.lower()}. {best_text} {weak_text} "
-            f"Management should protect demonstrated strengths while prioritising evidence-led corrective action "
+            f"{company['company_name']} operates in the {company['industry']} sector and has a {bhi_status.lower()} "
+            f"Business Health Index of {_fmt_num(bhi, 2)}/5.0, classified as {bhi_label.lower()}. {status_text} "
+            f"{best_text} {weak_text} Management should protect demonstrated strengths while prioritising evidence-led corrective action "
             f"in the weakest KPI areas. The scores identify performance signals; they do not, on their own, establish root causes."
         )
 
@@ -859,11 +801,22 @@ def build_report_context(review_id: int) -> Dict[str, Any]:
         "bhi": bhi,
         "bhi_label": bhi_label,
         "bhi_interpretation": bhi_interpretation,
+        "bhi_status": bhi_status,
         "kpi_rows": kpi_rows,
         "scored_kpi_count": len(scored_rows),
         "expected_kpi_count": expected_kpis,
-        "coverage_pct": coverage_pct,
+        "coverage_pct": kpi_coverage_pct,
+        "weighted_pillar_coverage_pct": weighted_coverage_pct,
         "pillar_averages": pillar_avgs,
+        "assessed_pillar_averages": assessed_pillar_avgs,
+        "pillar_weights": pillar_weights,
+        "pillar_status": pillar_status,
+        "pillar_expected_kpi_counts": scorecard["pillar_expected_kpi_counts"],
+        "pillar_valid_kpi_counts": scorecard["pillar_valid_kpi_counts"],
+        "assessed_pillars": scorecard["assessed_pillars"],
+        "partially_assessed_pillars": scorecard["partially_assessed_pillars"],
+        "unassessed_pillars": unassessed_pillars,
+        "scoring_warnings": scoring_warnings,
         "strong_kpis": strong_rows,
         "weak_kpis": weak_rows,
         "executive_summary": executive_summary,
@@ -1039,18 +992,23 @@ def _pillar_chart(pillar_averages: Dict[str, float]) -> Optional[io.BytesIO]:
 def _financial_chart(financial: Dict[str, Any]) -> Optional[io.BytesIO]:
     data = financial.get("data") or {}
     rev = data.get("rev")
-    if not isinstance(rev, list) or len(rev) < 3:
+    if not isinstance(rev, list) or len(rev) < 3 or any(value is None for value in rev[:3]):
         return None
     ebitda = data.get("ebitda") if isinstance(data.get("ebitda"), list) else []
     profit = data.get("profit") if isinstance(data.get("profit"), list) else []
     labels = ["Year -2", "Year -1", "Current year"]
     fig, ax = plt.subplots(figsize=(7.2, 3.2))
     ax.plot(labels, rev[:3], marker="o", linewidth=2.2, label="Revenue")
-    if len(ebitda) >= 3:
+    if len(ebitda) >= 3 and all(value is not None for value in ebitda[:3]):
         ax.plot(labels, ebitda[:3], marker="o", linewidth=1.8, label="EBITDA")
-    if len(profit) >= 3:
+    if len(profit) >= 3 and all(value is not None for value in profit[:3]):
         ax.plot(labels, profit[:3], marker="o", linewidth=1.8, label="Net profit")
-    ax.set_ylabel("Amount (NGN)")
+    currency = str(financial.get("currency_code") or "Not specified")
+    scale = str(financial.get("amount_scale") or "Not specified")
+    basis = currency if currency not in ("Not specified", "Other") else "source unit"
+    if scale != "Not specified":
+        basis = f"{basis}, {scale.lower()}"
+    ax.set_ylabel(f"Amount ({basis})")
     ax.grid(axis="y", linestyle="--", alpha=0.25)
     ax.legend(frameon=False, loc="best")
     fig.tight_layout()
@@ -1172,9 +1130,10 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     story.append(Spacer(1, 0.2 * cm))
 
     summary_rows = [
-        ["Business Health Index", f"{_fmt_num(bhi, 2)} / 5.00", "Overall classification", context.get("bhi_label", "Not available")],
+        ["Business Health Index", f"{_fmt_num(bhi, 2)} / 5.00", "Assessment status", context.get("bhi_status", "Not available")],
+        ["Overall classification", context.get("bhi_label", "Not available"), "Weighted pillar coverage", _fmt_percent(context.get("weighted_pillar_coverage_pct"), 1)],
         ["Scored KPIs", str(context.get("scored_kpi_count", 0)), "Defined KPIs", str(context.get("expected_kpi_count", 0))],
-        ["Pillars assessed", str(len(pillar_averages)), "KPI coverage", _fmt_percent(context.get("coverage_pct"), 1)],
+        ["Pillars fully assessed", f"{len(context.get('assessed_pillars') or [])} / {len(context.get('pillar_weights') or {})}", "KPI coverage", _fmt_percent(context.get("coverage_pct"), 1)],
         ["Priority weaknesses", str(len(context.get("weak_kpis", []))), "Strong KPIs", str(len(context.get("strong_kpis", [])))],
     ]
     summary_table = Table(summary_rows, colWidths=[4.0 * cm, 4.8 * cm, 4.0 * cm, 4.5 * cm])
@@ -1212,51 +1171,95 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     # 3. Business health and pillar performance
     _add_section(story, "2. Business Health and Pillar Performance", styles)
     story.append(_p(
-        "The pillar results below are calculated from the KPI scores saved against this review. "
-        "A pillar average is the arithmetic mean of its scored KPIs. The report uses the BHI saved by the Scoring Dashboard where available.",
+        "Pillar averages are the arithmetic mean of the valid scored KPIs assigned to each pillar. "
+        "The Business Health Index is calculated using configured pillar weights normalised across assessed pillars only. "
+        "Unassessed pillars are excluded from the BHI denominator and are not treated as zero performance.",
         styles["body"],
     ))
     pillar_rows = []
-    for pillar, score in sorted(pillar_averages.items(), key=lambda item: item[1]):
-        band, interpretation = _score_band(score)
-        count = sum(1 for row in kpi_rows if row["pillar"] == pillar and _to_float(row.get("score")) is not None)
-        pillar_rows.append([pillar.title(), f"{score:.2f}/5.00", band, str(count), interpretation])
+    configured_weights = context.get("pillar_weights") or {}
+    pillar_status = context.get("pillar_status") or {}
+    expected_counts = context.get("pillar_expected_kpi_counts") or {}
+    valid_counts = context.get("pillar_valid_kpi_counts") or {}
+    for pillar, weight in configured_weights.items():
+        score = pillar_averages.get(pillar)
+        status = pillar_status.get(pillar, "NOT_ASSESSED")
+        count = valid_counts.get(pillar, 0)
+        expected_count = expected_counts.get(pillar, 0)
+        if status == "ASSESSED" and score is not None:
+            band, interpretation = _score_band(score)
+            score_text = f"{score:.2f}/5.00"
+            management_text = f"{band}: {interpretation}"
+        elif status == "PARTIALLY_ASSESSED" and score is not None:
+            score_text = f"Indicative {score:.2f}/5.00"
+            management_text = f"Partial evidence only ({count}/{expected_count} configured KPIs); excluded from BHI until complete."
+        elif status == "UNCONFIGURED":
+            score_text = "Not assessed"
+            management_text = "No KPI definitions are configured for this pillar."
+        else:
+            score_text = "Not assessed"
+            management_text = "No valid scored KPI is available for this pillar."
+        pillar_rows.append([pillar.title(), f"{weight * 100.0:.1f}%", score_text, f"{count}/{expected_count}", management_text])
     if pillar_rows:
         story.append(_table(
-            ["Pillar", "Average score", "Assessment", "KPIs", "Management interpretation"],
+            ["Pillar", "Configured weight", "Average score", "KPIs", "Management interpretation"],
             pillar_rows,
-            [2.6 * cm, 2.3 * cm, 2.5 * cm, 1.2 * cm, 8.7 * cm],
+            [2.5 * cm, 2.4 * cm, 2.4 * cm, 1.0 * cm, 8.7 * cm],
             styles,
             font_size=7.0,
         ))
         story.append(Spacer(1, 0.35 * cm))
-        chart = _pillar_chart(pillar_averages)
+        chart = _pillar_chart(context.get("assessed_pillar_averages") or {})
         if chart:
             story.append(Image(chart, width=16.8 * cm, height=8.2 * cm, kind="proportional"))
     else:
-        story.append(_p("No pillar averages are available for this review.", styles["body"]))
+        story.append(_p("No configured pillar weights are available for this review.", styles["body"]))
+
+    if context.get("bhi_status") == "PROVISIONAL":
+        outstanding = ", ".join(context.get("unassessed_pillars") or []) or "one or more configured pillars"
+        story.append(_p(
+            f"Provisional assessment: {context.get('weighted_pillar_coverage_pct', 0):.1f}% of configured pillar weight is assessed. "
+            f"Outstanding pillar(s): {outstanding}. The BHI is normalised over assessed pillar weights only.",
+            styles["small"],
+        ))
+
+    for warning in context.get("scoring_warnings") or []:
+        story.append(_bullet(f"Scoring reconciliation: {warning}", styles))
 
     story.append(Paragraph("Pillar-by-pillar diagnostic observations", styles["h2"]))
-    if pillar_averages:
-        for pillar, score in sorted(pillar_averages.items(), key=lambda item: item[1]):
-            band, interpretation = _score_band(score)
-            related = [row for row in kpi_rows if row["pillar"] == pillar]
-            drivers = ", ".join(
-                f"{row['name']} ({_fmt_num(row['score'], 1)}/5)" for row in related
-            ) or "No individual KPI detail was saved."
+    for pillar, weight in configured_weights.items():
+        score = pillar_averages.get(pillar)
+        status = pillar_status.get(pillar, "NOT_ASSESSED")
+        valid_count = valid_counts.get(pillar, 0)
+        expected_count = expected_counts.get(pillar, 0)
+        related = [row for row in kpi_rows if row["pillar"] == pillar and _to_float(row.get("score")) is not None]
+        drivers = ", ".join(
+            f"{row['name']} ({_fmt_num(row['score'], 1)}/5)" for row in related
+        ) or "No individual KPI score is available."
+        if status == "UNASSESSED" or status == "NOT_ASSESSED" or status == "UNCONFIGURED":
             story.append(_bullet(
-                f"{pillar.title()}: {score:.2f}/5.00 ({band}). {interpretation} "
-                f"Recorded KPI evidence: {drivers}.", styles
+                f"{pillar.title()}: not assessed. The configured weight is {weight * 100.0:.1f}%; "
+                f"{expected_count} KPI definition(s) are configured and {valid_count} have valid scores. No performance conclusion is drawn.",
+                styles,
             ))
-    else:
-        story.append(_bullet("Pillar-level interpretation is unavailable because no scored KPIs were found.", styles))
+        elif status == "PARTIALLY_ASSESSED":
+            story.append(_bullet(
+                f"{pillar.title()}: partial indicative average {score:.2f}/5.00 based on {valid_count} of {expected_count} configured KPIs. "
+                f"This partial result is excluded from the BHI and weighted coverage until all configured KPIs are valid. Evidence: {drivers}.",
+                styles,
+            ))
+        else:
+            band, interpretation = _score_band(score)
+            story.append(_bullet(
+                f"{pillar.title()}: {score:.2f}/5.00 ({band}). {interpretation} Recorded KPI evidence: {drivers}.", styles
+            ))
     story.append(PageBreak())
 
     # 4. KPI scorecard
     _add_section(story, "3. Detailed KPI Performance Scorecard", styles)
     story.append(_p(
         "This scorecard connects each recorded KPI result to its pillar, underlying input value where supplied, "
-        "configured scoring direction and score-band interpretation. A score is a screening signal and does not establish root cause.",
+        "configured scoring direction and score-band interpretation. Missing or invalid values are shown as not assessed, not as zero. A score is a screening signal and does not establish root cause.",
         styles["body"],
     ))
     kpi_table_rows = []
@@ -1267,7 +1270,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             row["pillar"].title(),
             _format_kpi_value(row.get("value"), row.get("unit")),
             _fmt_num(row.get("score"), 1) if row.get("score") is not None else "Not scored",
-            band,
+            (band if row.get("score") is not None else "Not assessed"),
             row.get("direction", "Not specified").replace("_", " ").title(),
         ])
     if kpi_table_rows:
@@ -1283,9 +1286,15 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             band, interpretation = _score_band(row.get("score"))
             story.append(Paragraph(_paragraph_text(f"{row['name']} - {band}"), styles["h2"]))
             value_text = _format_kpi_value(row.get("value"), row.get("unit"))
+            if row.get("score") is None:
+                status_text = row.get("reason") or "No valid KPI score is available."
+                score_text = "Not assessed"
+            else:
+                status_text = interpretation
+                score_text = f"{_fmt_num(row.get('score'), 1)}/5.0"
             story.append(_p(
                 f"Pillar: {row['pillar'].title()}. Recorded value: {value_text}. "
-                f"Score: {_fmt_num(row.get('score'), 1)}/5.0. {interpretation} "
+                f"Score: {score_text}. {status_text} "
                 f"Scoring direction in the configured KPI definition: {row.get('direction', 'not specified').replace('_', ' ')}.",
                 styles["body"],
             ))
@@ -1301,14 +1310,18 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
         rev = data.get("rev") if isinstance(data.get("rev"), list) else []
         ebitda = data.get("ebitda") if isinstance(data.get("ebitda"), list) else []
         profit = data.get("profit") if isinstance(data.get("profit"), list) else []
-        if len(rev) >= 3 and len(ebitda) >= 3 and len(profit) >= 3:
+        currency_code = financial.get("currency_code") or "Not specified"
+        amount_scale = financial.get("amount_scale") or "Not specified"
+        basis_text = f"Currency: {currency_code}; amount scale: {amount_scale}."
+        story.append(_p(basis_text, styles["small"]))
+        if len(rev) >= 3 and len(ebitda) >= 3 and len(profit) >= 3 and all(value is not None for value in rev[:3] + ebitda[:3] + profit[:3]):
             financial_rows = []
             for index, year_label in enumerate(("Year -2", "Year -1", "Current year")):
                 financial_rows.append([
                     year_label,
-                    _fmt_money(rev[index]),
-                    _fmt_money(ebitda[index]),
-                    _fmt_money(profit[index]),
+                    _fmt_money(rev[index], currency_code=currency_code),
+                    _fmt_money(ebitda[index], currency_code=currency_code),
+                    _fmt_money(profit[index], currency_code=currency_code),
                 ])
             story.append(_table(
                 ["Period", "Revenue", "EBITDA", "Net profit"],
@@ -1342,7 +1355,7 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             if kind == "percent":
                 display = _fmt_percent(value * 100.0)
             elif kind == "money":
-                display = _fmt_money(value)
+                display = _fmt_money(value, currency_code=currency_code)
             else:
                 display = f"{_fmt_num(value, 2)}x"
             ratio_rows.append([label, display])
@@ -1356,6 +1369,14 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
             story.append(Paragraph("Financial interpretation and management implications", styles["h2"]))
             for observation in observations:
                 story.append(_bullet(observation, styles))
+        warnings = financial.get("warnings") or []
+        if warnings:
+            story.append(Paragraph("Financial statement validation and reconciliation", styles["h2"]))
+            for warning in warnings:
+                story.append(_bullet(warning, styles))
+        missing_fields = financial.get("missing_fields") or []
+        if missing_fields:
+            story.append(_p("Fields not supplied: " + "; ".join(missing_fields), styles["small"]))
     else:
         story.append(_p(
             "No saved financial statement payload was found for this review. The financial pillar's KPI scores remain part of the business health assessment, "
@@ -1366,6 +1387,13 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     insights = financial_ai.get("insights") or []
     alerts = financial_ai.get("alerts") or []
     story.append(Paragraph("Financial Analyzer commentary and alerts", styles["h2"]))
+    ai_status = financial_ai.get("ai_status") or "not_run"
+    if ai_status == "generated":
+        story.append(_p("AI commentary status: successfully generated. Rules-based findings and AI commentary are shown as separate outputs.", styles["small"]))
+    elif ai_status == "unavailable":
+        story.append(_p("AI commentary status: not generated because the AI service was unavailable or not configured. The report uses rules-based findings and recorded data-quality warnings only.", styles["small"]))
+    else:
+        story.append(_p("AI commentary status: no verifiable successful AI generation is recorded for this assessment.", styles["small"]))
     if insights:
         for item in insights[:20]:
             story.append(_bullet(item, styles))
@@ -1554,11 +1582,15 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     # 12. Methodology and data limitations
     _add_section(story, "11. Methodology, Data Coverage and Limitations", styles)
     methodology = [
-        "KPI scores are read from the selected review's saved score records. Where no score record exists, the report may calculate a display-only score from saved KPI inputs and the configured KPI scoring rules; it does not write that result back to the database.",
-        "Pillar averages are the arithmetic mean of the scored KPIs assigned to each pillar.",
-        "The Business Health Index uses the BHI saved by the Scoring Dashboard. If no saved BHI is available, the report derives it as the arithmetic mean of the available pillar averages, consistent with the current dashboard calculation.",
-        "KPI classifications and recommendations are based on the configured KPI definitions and score bands. A low score identifies a performance gap but does not prove why the gap occurred.",
-        "Financial statement ratios are calculated only when the relevant three-year income statement, balance sheet and cash-flow values are present in the saved Financial Analyzer payload.",
+        "KPI scores are recalculated from the selected review's current saved KPI inputs using the authoritative scoring engine and configured KPI definitions. Saved score rows are used as a reconciliation reference, not as an alternative scoring authority.",
+        "KPI scoring bands use explicit continuous inclusive/exclusive boundaries. Missing, non-finite, invalid or uncovered values are reported as not assessed; they are not converted to zero.",
+        "Pillar averages are the arithmetic mean of valid scored KPIs assigned to each pillar. A pillar qualifies as fully assessed for BHI only when every KPI configured for that pillar has a valid score; partial pillar averages may be shown for diagnosis but are excluded from BHI.",
+        "The permanent Business Health Index methodology is the configured-weighted average of fully assessed pillar scores, divided by the sum of configured weights for fully assessed pillars. Weights for partially assessed and unassessed pillars are excluded from the denominator and are not treated as zero performance.",
+        "Weighted pillar coverage is the sum of configured weights for assessed pillars divided by the total configured pillar weights. The BHI is labelled provisional whenever weighted pillar coverage is below 100 percent or a configured pillar remains unassessed.",
+        "KPI classifications and recommendations are based on configured KPI definitions and scoring bands. A low score identifies a performance signal but does not prove its root cause.",
+        "Financial ratios and financial validation warnings are produced by the same financial calculation engine used by the Financial Analyzer. Undefined ratios remain unavailable rather than being reported as zero.",
+        "Financial currency and amount scale are shown only when explicitly recorded in the Financial Analyzer source payload; the report does not infer them from company location.",
+        "AI commentary is identified as generated only when a successful AI response is recorded. Provider failures are not presented as AI analysis; rules-based findings remain separately identified.",
         "Benchmark comparisons are shown only where the application has a configured industry reference. Current configured references are not represented as externally verified market data.",
     ]
     for item in methodology:
@@ -1568,8 +1600,15 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     coverage_rows = [
         ["KPI definitions configured", str(context.get("expected_kpi_count", 0))],
         ["KPI results available", str(context.get("scored_kpi_count", 0))],
-        ["Pillars assessed", str(len(pillar_averages))],
+        ["KPI coverage", _fmt_percent(context.get("coverage_pct"), 1)],
+        ["Pillars fully assessed", f"{len(context.get('assessed_pillars') or [])} / {len(context.get('pillar_weights') or {})}"],
+        ["Partially assessed pillars", str(len(context.get("partially_assessed_pillars") or []))],
+        ["Weighted pillar coverage", _fmt_percent(context.get("weighted_pillar_coverage_pct"), 1)],
+        ["BHI status", str(context.get("bhi_status", "Not available"))],
+        ["Unassessed pillars", ", ".join(context.get("unassessed_pillars") or []) or "None"],
         ["Financial statement payload", "Available" if financial.get("available") else "Not available"],
+        ["Financial currency / scale", f"{financial.get('currency_code', 'Not specified')} / {financial.get('amount_scale', 'Not specified')}"],
+        ["Financial AI status", str(financial_ai.get("ai_status") or "Not recorded")],
         ["Financial Analyzer insights", str(len(financial_ai.get("insights") or []))],
         ["Financial risk alerts", str(len(financial_ai.get("alerts") or []))],
         ["External market / competitor evidence", "Not supplied"],

@@ -1,1332 +1,1645 @@
+"""Executive Business Diagnostic PDF reporting for Chumcred StratIQ.
 
-# ==========================================================
-# core/pdf_engine.py — Branded Diagnostic PDF Report Export
-# ==========================================================
+This module is the single PDF-reporting entry point used by the Scoring
+Dashboard. It reads the selected review's saved records through db.repository,
+so it follows the same STRATIQ_DB_PATH / persistent-volume configuration as
+the rest of the application.
+
+The report is evidence-led: it distinguishes recorded scores from
+interpretation, proposed actions, and information that was not supplied.
+"""
 
 from __future__ import annotations
 
+import html
 import io
-import os
 import json
-import sqlite3
+import math
 from datetime import datetime
-from typing import Any, Dict, List, Tuple, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from reportlab.lib.pagesizes import A4
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import cm
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_LEFT, TA_CENTER
 from reportlab.platypus import (
-    SimpleDocTemplate,
+    Image,
+    KeepTogether,
+    PageBreak,
     Paragraph,
+    SimpleDocTemplate,
     Spacer,
     Table,
     TableStyle,
-    PageBreak,
-    Image,
-    KeepTogether,
 )
 
-# ==========================================================
-# APPLICATION MODULES
-# ==========================================================
-
-# IMPORTANT:
-# The PDF engine MUST use the same database connection
-# as the main StratIQ application.
-#
-# Do not create a separate SQLite connection here.
-# get_conn() automatically uses the canonical DB_PATH
-# configured in db/repository.py.
-
 from db.repository import (
+    get_conn,
+    get_kpi_inputs,
     get_review_by_id,
     get_scores,
-    get_kpi_inputs,
-    get_conn,
+    load_ai_report,
+    load_financial_raw,
 )
 
 try:
-    # Preferred KPI registry
     from core.kpi_registry import load_kpis
-except Exception:
+except Exception:  # pragma: no cover - safe fallback for incomplete deployments
     load_kpis = None
 
-
-# ==========================================================
-# FINANCIAL ANALYZER AI PERSISTENCE
-# ==========================================================
-
-def _get_db_conn() -> sqlite3.Connection:
-    """
-    Always use the canonical StratIQ database connection.
-
-    This ensures that:
-    - The main application
-    - Financial Analyzer
-    - PDF report generation
-
-    all use exactly the same SQLite database.
-
-    Railway production uses the persistent-volume database
-    configured in db/repository.py.
-    """
-    return get_conn()
+try:
+    from core.benchmarking import compare_to_benchmark
+except Exception:  # pragma: no cover
+    compare_to_benchmark = None
 
 
-def _ensure_financial_ai_table(conn: sqlite3.Connection) -> None:
-    """
-    Create the financial_ai table if it does not exist.
-    """
+# ---------------------------------------------------------------------------
+# Brand and report constants
+# ---------------------------------------------------------------------------
 
-    cur = conn.cursor()
+BRAND_GREEN = colors.HexColor("#0B5E4A")
+BRAND_DARK = colors.HexColor("#173B35")
+BRAND_GOLD = colors.HexColor("#B99A5B")
+PALE_GREEN = colors.HexColor("#EAF3EF")
+PALE_GREY = colors.HexColor("#F4F6F7")
+MID_GREY = colors.HexColor("#667085")
+DARK_TEXT = colors.HexColor("#202A33")
+BORDER = colors.HexColor("#D8DEE3")
+RISK_RED = colors.HexColor("#A83232")
+RISK_AMBER = colors.HexColor("#A86612")
+RISK_GREEN = colors.HexColor("#26734D")
 
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS financial_ai (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            review_id INTEGER NOT NULL,
-            content TEXT,
-            updated_at TEXT DEFAULT CURRENT_TIMESTAMP
-        )
-    """)
-
-    conn.commit()
+REPORT_TITLE = "EXECUTIVE BUSINESS DIAGNOSTIC & ADVISORY REPORT"
 
 
-def save_financial_ai_report(review_id: int, content: str) -> None:
-    """
-    Called from Financial Analyzer after Analyze Financials.
+# ---------------------------------------------------------------------------
+# Safe data helpers
+# ---------------------------------------------------------------------------
 
-    Saves the AI-generated financial narrative against
-    the relevant review ID.
-    """
+def _to_float(value: Any) -> Optional[float]:
+    """Convert a numeric-looking value to float; return None if unavailable."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, str):
+            cleaned = (
+                value.strip()
+                .replace(",", "")
+                .replace("NGN", "")
+                .replace("N", "")
+                .replace("%", "")
+                .replace("₦", "")
+                .replace("$", "")
+                .replace("£", "")
+                .replace("€", "")
+            )
+            if not cleaned:
+                return None
+            value = cleaned
+        result = float(value)
+        if math.isnan(result) or math.isinf(result):
+            return None
+        return result
+    except (TypeError, ValueError):
+        return None
 
-    conn = None
+
+def _fmt_num(value: Any, decimals: int = 2) -> str:
+    number = _to_float(value)
+    return "Not available" if number is None else f"{number:,.{decimals}f}"
+
+
+def _fmt_percent(value: Any, decimals: int = 2) -> str:
+    number = _to_float(value)
+    return "Not available" if number is None else f"{number:,.{decimals}f}%"
+
+
+def _fmt_money(value: Any, decimals: int = 2) -> str:
+    number = _to_float(value)
+    return "Not available" if number is None else f"NGN {number:,.{decimals}f}"
+
+
+def _plain(value: Any, default: str = "Not available") -> str:
+    if value is None:
+        return default
+    text = str(value).strip()
+    return text if text else default
+
+
+def _paragraph_text(value: Any) -> str:
+    """Escape user/database content before passing it to ReportLab Paragraph."""
+    return html.escape(_plain(value), quote=False).replace("\n", "<br/>")
+
+
+def _review_fields(review: Any) -> Dict[str, Any]:
+    """Normalize the repository's tuple/dict review representations."""
+    if isinstance(review, dict):
+        return {
+            "id": review.get("id"),
+            "company_name": review.get("company_name") or "Company",
+            "industry": review.get("industry") or "Not specified",
+            "created_by": review.get("created_by"),
+            "created_at": review.get("created_at"),
+        }
+    if isinstance(review, (list, tuple)):
+        # Current repository returns: id, company_name, industry, created_by, created_at.
+        return {
+            "id": review[0] if len(review) > 0 else None,
+            "company_name": (review[1] if len(review) > 1 and review[1] else "Company"),
+            "industry": (review[2] if len(review) > 2 and review[2] else "Not specified"),
+            "created_by": review[3] if len(review) > 3 else None,
+            "created_at": review[4] if len(review) > 4 else None,
+        }
+    raise ValueError("The selected review record has an unsupported format.")
+
+
+def _load_score_summary(review_id: int) -> Dict[str, Any]:
+    """Read the persisted BHI and pillar averages without changing the database."""
+    try:
+        conn = get_conn()
+        try:
+            row = conn.execute(
+                """
+                SELECT bhi, pillar_averages, created_at
+                FROM score_summaries
+                WHERE review_id=?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (int(review_id),),
+            ).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        return {}
+
+    if not row:
+        return {}
 
     try:
-        conn = _get_db_conn()
-
-        _ensure_financial_ai_table(conn)
-
-        cur = conn.cursor()
-
-        # Replace the previous narrative for this review.
-        cur.execute(
-            "DELETE FROM financial_ai WHERE review_id=?",
-            (int(review_id),)
-        )
-
-        cur.execute(
-            """
-            INSERT INTO financial_ai (review_id, content)
-            VALUES (?, ?)
-            """,
-            (int(review_id), content or "")
-        )
-
-        conn.commit()
-
+        pillar_values = row["pillar_averages"]
+        if isinstance(pillar_values, str):
+            pillar_values = json.loads(pillar_values) if pillar_values else {}
+        if not isinstance(pillar_values, dict):
+            pillar_values = {}
     except Exception:
-        # Do not interrupt the user's application workflow
-        # if financial AI persistence encounters an error.
-        return
+        pillar_values = {}
 
-    finally:
-        if conn is not None:
-            conn.close()
+    normalized_pillars = {}
+    for pillar, value in pillar_values.items():
+        number = _to_float(value)
+        if number is not None:
+            normalized_pillars[str(pillar).upper()] = number
 
-
-def load_financial_ai_report(review_id: int) -> str:
-    """
-    Retrieves the saved Financial Analyzer AI narrative
-    for inclusion in the diagnostic PDF report.
-    """
-
-    conn = None
-
-    try:
-        conn = _get_db_conn()
-
-        _ensure_financial_ai_table(conn)
-
-        cur = conn.cursor()
-
-        cur.execute("""
-            SELECT content
-            FROM financial_ai
-            WHERE review_id=?
-            ORDER BY id DESC
-            LIMIT 1
-        """, (int(review_id),))
-
-        row = cur.fetchone()
-
-        if not row:
-            return ""
-
-        return (row["content"] or "").strip()
-
-    except Exception:
-        return ""
-
-    finally:
-        if conn is not None:
-            conn.close()
+    return {
+        "bhi": _to_float(row["bhi"]),
+        "pillar_averages": normalized_pillars,
+        "created_at": row["created_at"],
+    }
 
 
-# ==========================================================
-# PDF HELPERS
-# ==========================================================
+def _score_from_rules(value: Any, rules: Sequence[Dict[str, Any]]) -> Optional[float]:
+    number = _to_float(value)
+    if number is None:
+        return None
+    for rule in rules or []:
+        minimum = _to_float(rule.get("min")) if rule.get("min") is not None else None
+        maximum = _to_float(rule.get("max")) if rule.get("max") is not None else None
+        if (minimum is None or number >= minimum) and (maximum is None or number <= maximum):
+            return _to_float(rule.get("score"))
+    return 0.0
 
-def _project_root() -> str:
-    # /app/core/pdf_engine.py -> /app
-    return os.path.dirname(
-        os.path.dirname(os.path.abspath(__file__))
+
+def _load_kpi_definitions() -> Dict[str, Dict[str, Any]]:
+    if load_kpis:
+        try:
+            data = load_kpis() or {}
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _normalise_ai_payload(payload: Any) -> Dict[str, List[Any]]:
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return {"insights": [payload], "alerts": []}
+    if not isinstance(payload, dict):
+        return {"insights": [], "alerts": []}
+    insights = payload.get("insights") or payload.get("findings") or []
+    alerts = payload.get("alerts") or payload.get("risk_alerts") or []
+    if isinstance(insights, str):
+        insights = [insights]
+    if isinstance(alerts, str):
+        alerts = [alerts]
+    return {
+        "insights": list(insights) if isinstance(insights, (list, tuple)) else [],
+        "alerts": list(alerts) if isinstance(alerts, (list, tuple)) else [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Scoring and diagnostic interpretation
+# ---------------------------------------------------------------------------
+
+def _score_band(score: Any) -> Tuple[str, str]:
+    number = _to_float(score)
+    if number is None:
+        return "Not scored", "No score is available for this KPI."
+    if number < 2.0:
+        return "Critical weakness", "Requires immediate management investigation and corrective action."
+    if number < 3.0:
+        return "Weak", "Requires a defined improvement intervention and close monitoring."
+    if number < 4.0:
+        return "Moderate", "Performance should be monitored and improved where material."
+    if number < 4.5:
+        return "Strong", "Performance is relatively strong; management should sustain it."
+    return "Very strong", "Performance is a relative strength under the configured scoring rules."
+
+
+def _bhi_band(bhi: Any) -> Tuple[str, str]:
+    number = _to_float(bhi)
+    if number is None:
+        return "Not available", "The Business Health Index could not be established from the saved assessment."
+    if number >= 4.0:
+        return "Strong", "Management should sustain performance and pursue well-supported growth opportunities."
+    if number >= 3.0:
+        return "Moderate", "Management should prioritize targeted improvements in weaker pillars."
+    if number >= 2.0:
+        return "Weak", "Management should urgently address the most material performance gaps."
+    return "Critical", "An executive-led stabilisation and turnaround response is required."
+
+
+def _owner_for_pillar(pillar: str) -> str:
+    key = (pillar or "").upper()
+    mapping = {
+        "FINANCIAL": "CFO / Finance Director",
+        "CUSTOMER": "Chief Customer Officer / Commercial Director",
+        "OPERATIONS": "COO / Operations Director",
+        "PEOPLE": "CHRO / HR Director",
+        "STRATEGY": "CEO / Strategy Director",
+    }
+    return mapping.get(key, "Executive Management")
+
+
+def _kpi_recommendation(kpi_id: str, name: str, pillar: str) -> Tuple[str, str]:
+    key = (kpi_id or "").upper()
+    specific = {
+        "FIN_REV_GROWTH": (
+            "Decompose revenue movement by product, customer, region and channel; validate the revenue base; identify the strongest and weakest contributors; and assign accountable growth initiatives.",
+            "Commercial Director with CFO / Finance Director",
+        ),
+        "FIN_PROFIT_MARGIN": (
+            "Conduct a price-volume-mix and contribution-margin review; examine cost-to-serve, procurement, overhead and discount controls; and quantify the margin effect of each proposed intervention.",
+            "CFO / Finance Director with Business Unit Heads",
+        ),
+        "CUST_CHURN": (
+            "Introduce customer churn cohort analysis; segment churn by customer type, tenure, product and service channel; validate exit reasons; and establish targeted retention interventions with monthly tracking.",
+            "Chief Customer Officer / Commercial Director",
+        ),
+        "OPS_COST_RATIO": (
+            "Undertake a cost-driver review covering procurement, process efficiency, unit costs and controllable overheads; validate high-cost activities; and establish cost-to-output measures and approval controls.",
+            "COO / Operations Director with CFO / Procurement",
+        ),
+        "PEOPLE_ATTRITION": (
+            "Analyse attrition by role, tenure, location and manager; validate exit-interview themes; review critical-role retention, manager effectiveness, workload and career progression; and track regretted attrition.",
+            "CHRO / HR Director with Functional Heads",
+        ),
+    }
+    if key in specific:
+        return specific[key]
+    return (
+        f"Validate the underlying data for {name}; identify the operational drivers of the current score; agree a measurable corrective intervention; and review progress at the next management performance meeting.",
+        _owner_for_pillar(pillar),
     )
 
 
-def _logo_path() -> str:
-    # Logo location: assets/logo.png
-    return os.path.join(
-        _project_root(),
-        "assets",
-        "logo.png"
+def _priority_for_score(score: Any) -> Tuple[str, str]:
+    number = _to_float(score)
+    if number is None:
+        return "Review", "Before next assessment"
+    if number < 2.0:
+        return "Critical", "Days 0-30"
+    if number < 3.0:
+        return "High", "Days 0-30"
+    if number < 4.0:
+        return "Medium", "Days 31-60"
+    return "Monitor", "Days 61-90"
+
+
+def _build_kpi_rows(
+    score_rows: Sequence[Any],
+    inputs: Dict[str, Any],
+    definitions: Dict[str, Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    rows: Dict[str, Dict[str, Any]] = {}
+
+    for item in score_rows or []:
+        if isinstance(item, dict):
+            kpi_id = item.get("kpi_id") or item.get("kpi")
+            raw_value = item.get("raw_value")
+            score = item.get("score")
+            pillar = item.get("pillar")
+        else:
+            continue
+        if not kpi_id:
+            continue
+        kpi_id = str(kpi_id)
+        cfg = definitions.get(kpi_id, {})
+        if raw_value is None and kpi_id in inputs:
+            raw_value = inputs.get(kpi_id)
+        score_value = _to_float(score)
+        if score_value is None:
+            score_value = _score_from_rules(raw_value, cfg.get("scoring_rules", []))
+        rows[kpi_id] = {
+            "kpi_id": kpi_id,
+            "name": cfg.get("name") or kpi_id,
+            "pillar": str(pillar or cfg.get("pillar") or "UNKNOWN").upper(),
+            "value": _to_float(raw_value),
+            "score": score_value,
+            "unit": cfg.get("unit") or "number",
+            "direction": cfg.get("direction") or "not specified",
+            "scoring_rules": cfg.get("scoring_rules") or [],
+        }
+
+    # If no score rows were saved, derive display-only scores from available inputs.
+    # This does not write to the database or change the Scoring Dashboard's results.
+    if not rows:
+        for kpi_id, cfg in definitions.items():
+            if kpi_id not in inputs:
+                continue
+            raw_value = _to_float(inputs.get(kpi_id))
+            score_value = _score_from_rules(raw_value, cfg.get("scoring_rules", []))
+            rows[str(kpi_id)] = {
+                "kpi_id": str(kpi_id),
+                "name": cfg.get("name") or str(kpi_id),
+                "pillar": str(cfg.get("pillar") or "UNKNOWN").upper(),
+                "value": raw_value,
+                "score": score_value,
+                "unit": cfg.get("unit") or "number",
+                "direction": cfg.get("direction") or "not specified",
+                "scoring_rules": cfg.get("scoring_rules") or [],
+            }
+
+    return sorted(rows.values(), key=lambda row: (row["pillar"], row["kpi_id"]))
+
+
+def _derive_pillar_averages(kpi_rows: Sequence[Dict[str, Any]]) -> Dict[str, float]:
+    values: Dict[str, List[float]] = {}
+    for row in kpi_rows:
+        score = _to_float(row.get("score"))
+        pillar = str(row.get("pillar") or "UNKNOWN").upper()
+        if score is not None and pillar and pillar != "UNKNOWN":
+            values.setdefault(pillar, []).append(score)
+    return {
+        pillar: round(sum(scores) / len(scores), 2)
+        for pillar, scores in values.items()
+        if scores
+    }
+
+
+def _format_kpi_value(value: Any, unit: str) -> str:
+    number = _to_float(value)
+    if number is None:
+        return "Not supplied"
+    unit_key = (unit or "").lower()
+    if unit_key in ("percent", "%", "percentage"):
+        return f"{number:,.2f}%"
+    if unit_key in ("currency", "money", "ngn"):
+        return _fmt_money(number)
+    if unit_key in ("ratio", "multiple", "x"):
+        return f"{number:,.2f}x"
+    return f"{number:,.2f}"
+
+
+def _build_swot(kpi_rows: Sequence[Dict[str, Any]]) -> Dict[str, List[str]]:
+    strengths = []
+    weaknesses = []
+    opportunities = []
+    internal_exposures = []
+
+    ordered = sorted(
+        [row for row in kpi_rows if _to_float(row.get("score")) is not None],
+        key=lambda row: _to_float(row.get("score")) or 0,
+        reverse=True,
+    )
+
+    for row in ordered:
+        score = _to_float(row.get("score"))
+        label = f"{row['name']} ({row['pillar']})"
+        if score is not None and score >= 4.0:
+            strengths.append(f"{label} scored {score:.1f}/5 under the configured KPI scoring rules.")
+        elif score is not None and score <= 2.0:
+            weaknesses.append(f"{label} scored {score:.1f}/5 and is a priority performance gap.")
+
+    for row in ordered:
+        score = _to_float(row.get("score"))
+        if score is not None and score <= 3.0:
+            recommendation, _ = _kpi_recommendation(row["kpi_id"], row["name"], row["pillar"])
+            opportunities.append(
+                f"Potential improvement opportunity in {row['name']}: {recommendation}"
+            )
+        if score is not None and score <= 2.0:
+            internal_exposures.append(
+                f"If {row['name']} remains weak, it may constrain performance in the {row['pillar'].title()} pillar. The score identifies exposure, not its root cause."
+            )
+
+    if not strengths:
+        strengths = ["No KPI met the report's strength threshold of 4.0/5.0 in the saved assessment."]
+    if not weaknesses:
+        weaknesses = ["No KPI scored 2.0/5.0 or below in the saved assessment."]
+    if not opportunities:
+        opportunities = ["No material KPI improvement opportunity was identified from the saved scores alone."]
+    if not internal_exposures:
+        internal_exposures = ["No critical or weak KPI exposure was identified from the saved scores alone."]
+
+    return {
+        "strengths": strengths,
+        "weaknesses": weaknesses,
+        "opportunities": opportunities,
+        "internal_exposures": internal_exposures,
+        "external_threat_note": "External market, competitor, regulatory and macroeconomic threats were not assessed because no supporting external evidence was supplied for this review.",
+    }
+
+
+def _investigation_for_kpi(kpi_id: str, name: str, pillar: str) -> Tuple[str, str, str]:
+    """Provide diagnostic questions and evidence to test, not assumed causes."""
+    key = (kpi_id or "").upper()
+    mapping = {
+        "FIN_REV_GROWTH": (
+            "Which products, regions, channels and customer segments explain the revenue movement? Is growth driven by volume, price or mix, and how much is recurring?",
+            "Monthly revenue by product, channel and region; customer volumes; usage/ARPU; pricing and discount history.",
+            "Commercial Director with CFO / Finance Director",
+        ),
+        "FIN_PROFIT_MARGIN": (
+            "Which products or customer segments contribute most and least to margin? How do discounts, cost-to-serve, procurement and overhead allocation affect profitability?",
+            "Management accounts by product/segment; price-volume-mix analysis; discount approvals; cost allocations; supplier and operating-cost data.",
+            "CFO / Finance Director with Business Unit Heads",
+        ),
+        "CUST_CHURN": (
+            "Which customer cohorts, products, regions or tenure groups account for churn? What reasons are recorded, and do churn events correlate with service complaints, quality, pricing or competitor offers?",
+            "Customer cohort and CRM records; churn reason codes; complaints; service availability/quality data; retention campaign results.",
+            "Chief Customer Officer / Commercial Director",
+        ),
+        "OPS_COST_RATIO": (
+            "Which cost centres and expense categories drive the ratio? How have unit costs moved over time? Are actual costs consistent with budgets, contracts and service/output levels?",
+            "Cost-centre actuals versus budget; general ledger; supplier contracts; unit-cost measures; procurement records; operating volumes.",
+            "COO / Operations Director with CFO / Procurement",
+        ),
+        "PEOPLE_ATTRITION": (
+            "Which roles, functions, locations, managers or tenure groups have the highest attrition? What reasons are recorded, and is attrition voluntary, regretted or concentrated in critical roles?",
+            "HRIS joiner/leaver records; exit interviews; tenure and role data; compensation and engagement results; succession and vacancy records.",
+            "CHRO / HR Director with Functional Heads",
+        ),
+    }
+    if key in mapping:
+        return mapping[key]
+    return (
+        f"What operational, financial or customer factors explain the current result for {name}? Is the result persistent, concentrated in a segment, or affected by data-quality issues?",
+        "Source-system records for the KPI; historical trend; segment or business-unit breakdown; target and actual performance evidence.",
+        _owner_for_pillar(pillar),
     )
 
 
-def _safe_str(x: Any) -> str:
-    return "" if x is None else str(x)
+def _build_investigation_agenda(kpi_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
+    agenda = []
+    for row in sorted(
+        kpi_rows,
+        key=lambda item: (_to_float(item.get("score")) if _to_float(item.get("score")) is not None else 99),
+    ):
+        score = _to_float(row.get("score"))
+        if score is None or score > 3.0:
+            continue
+        questions, evidence, owner = _investigation_for_kpi(row["kpi_id"], row["name"], row["pillar"])
+        agenda.append({
+            "area": row["name"],
+            "score": f"{score:.1f}/5.0",
+            "questions": questions,
+            "evidence": evidence,
+            "owner": owner,
+        })
+    return agenda
 
 
-def _row_get(row: Any, key: str, default=None):
-    """
-    Supports sqlite3.Row and dictionary-like records.
-    """
+def _build_risk_register(kpi_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
+    risks = []
+    for row in kpi_rows:
+        score = _to_float(row.get("score"))
+        if score is None or score >= 3.5:
+            continue
+        priority, _ = _priority_for_score(score)
+        action, owner = _kpi_recommendation(row["kpi_id"], row["name"], row["pillar"])
+        if score < 2.0:
+            risk_statement = f"Critical performance weakness in {row['name']} within the {row['pillar']} pillar."
+            impact = "Sustained underperformance may affect the business outcome represented by this KPI. The specific cause and financial exposure require validation."
+        elif score < 3.0:
+            risk_statement = f"Weak performance signal in {row['name']} within the {row['pillar']} pillar."
+            impact = "The KPI may deteriorate or constrain performance if the underlying drivers are not addressed."
+        else:
+            risk_statement = f"Monitor {row['name']} because its score is below the strong-performance threshold."
+            impact = "The result warrants monitoring but does not, by itself, establish a material risk event."
+        risks.append({
+            "risk": risk_statement,
+            "evidence": f"Recorded score: {score:.1f}/5.0; KPI: {row['kpi_id']}; pillar: {row['pillar']}.",
+            "severity": priority,
+            "potential_impact": impact,
+            "recommended_response": action,
+            "owner": owner,
+        })
 
+    return risks
+
+
+def _build_recommendations(kpi_rows: Sequence[Dict[str, Any]]) -> List[Dict[str, str]]:
+    recommendations = []
+    for row in sorted(
+        kpi_rows,
+        key=lambda item: (_to_float(item.get("score")) if _to_float(item.get("score")) is not None else 99),
+    ):
+        score = _to_float(row.get("score"))
+        if score is None or score >= 4.0:
+            continue
+        action, owner = _kpi_recommendation(row["kpi_id"], row["name"], row["pillar"])
+        priority, timeline = _priority_for_score(score)
+        recommendations.append({
+            "priority": priority,
+            "area": row["name"],
+            "evidence": f"{score:.1f}/5.0 ({row['pillar']})",
+            "action": action,
+            "owner": owner,
+            "timeline": timeline,
+            "proposed_measure": "Reassess the KPI at the next review; target at least a one-band improvement, subject to management validation of the baseline and feasibility.",
+        })
+
+    # Include a sustainment action for the strongest recorded KPI(s).
+    strong_rows = [row for row in kpi_rows if (_to_float(row.get("score")) or 0) >= 4.5]
+    for row in strong_rows[:2]:
+        recommendations.append({
+            "priority": "Monitor",
+            "area": f"Sustain {row['name']}",
+            "evidence": f"{_to_float(row['score']):.1f}/5.0 ({row['pillar']})",
+            "action": "Document the practices supporting this result, monitor the KPI monthly, and protect the controls or capabilities associated with the current performance level.",
+            "owner": _owner_for_pillar(row["pillar"]),
+            "timeline": "Days 61-90",
+            "proposed_measure": "Maintain a score of at least 4.0/5.0 at the next assessment, subject to the same scoring definition.",
+        })
+
+    if not recommendations:
+        recommendations.append({
+            "priority": "Monitor",
+            "area": "Performance governance",
+            "evidence": "No KPI scored below 4.0/5.0.",
+            "action": "Maintain monthly KPI review, validate source data and monitor any movement from the current performance baseline.",
+            "owner": "Executive Management",
+            "timeline": "Days 0-30",
+            "proposed_measure": "Maintain or improve the current BHI at the next assessment.",
+        })
+
+    return recommendations
+
+
+def _load_financial_payload(review_id: int) -> Dict[str, Any]:
+    """Load financial data through the repository, with legacy data_json fallback."""
+    payload: Dict[str, Any] = {}
     try:
-        if isinstance(row, sqlite3.Row):
-            return row[key] if key in row.keys() else default
-
-        if isinstance(row, dict):
-            return row.get(key, default)
-
+        loaded = load_financial_raw(int(review_id)) or {}
+        if isinstance(loaded, dict):
+            payload.update(loaded)
     except Exception:
         pass
 
-    return default
-
-
-def _fmt_num(x: Any, nd: int = 2) -> str:
+    # Some earlier production schemas stored JSON in data_json rather than
+    # payload. Merge all usable rows so one older metric row cannot hide another.
     try:
-        v = float(x)
-
-        if abs(v) >= 1000:
-            return f"{v:,.{nd}f}"
-
-        return f"{v:.{nd}f}"
-
+        conn = get_conn()
+        try:
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(financial_raw)").fetchall()
+            }
+            if "data_json" in columns:
+                rows = conn.execute(
+                    """
+                    SELECT data_json
+                    FROM financial_raw
+                    WHERE review_id=? AND data_json IS NOT NULL AND TRIM(data_json) <> ''
+                    ORDER BY id ASC
+                    """,
+                    (int(review_id),),
+                ).fetchall()
+                for row in rows:
+                    value = row["data_json"]
+                    try:
+                        parsed = json.loads(value) if isinstance(value, str) else value
+                    except Exception:
+                        continue
+                    if isinstance(parsed, dict):
+                        additions = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+                        for key, item in additions.items():
+                            payload.setdefault(key, item)
+        finally:
+            conn.close()
     except Exception:
-        return "0.00"
+        pass
+    return payload
 
 
-def _mean(values: List[float]) -> float:
-    vals = [
-        v for v in values
-        if isinstance(v, (int, float))
-    ]
+def _normalise_financial_data(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    result = dict(raw)
 
-    return sum(vals) / len(vals) if vals else 0.0
+    aliases = {
+        "rev": ("revenue", "total_revenue", "sales"),
+        "ebitda": ("ebitda_amount", "operating_ebitda"),
+        "profit": ("net_profit", "net_income", "profit_after_tax"),
+        "assets": ("total_assets",),
+        "equity": ("total_equity", "shareholders_equity"),
+        "debt": ("total_debt", "borrowings"),
+        "ocf": ("operating_cash_flow", "cash_from_operations"),
+        "capex": ("capital_expenditure", "capital_expenditures"),
+    }
+    for canonical, candidates in aliases.items():
+        if canonical not in result:
+            for candidate in candidates:
+                if candidate in result:
+                    result[canonical] = result[candidate]
+                    break
+
+    for key in ("rev", "ebitda", "profit"):
+        values = result.get(key)
+        if isinstance(values, (list, tuple)):
+            result[key] = [_to_float(value) for value in values[:3]]
+        elif values is not None:
+            result[key] = [_to_float(values)]
+
+    for key in (
+        "assets", "equity", "current_assets", "current_liabilities", "debt",
+        "ocf", "capex", "cust_churn", "ops_cost_ratio", "people_attrition",
+    ):
+        if key in result:
+            result[key] = _to_float(result.get(key))
+    return result
 
 
-def _normalize_industry(industry: str) -> str:
-    return (industry or "").strip().lower()
+def _financial_analysis(raw: Any) -> Dict[str, Any]:
+    data = _normalise_financial_data(raw)
+    if not data:
+        return {"available": False, "data": {}, "metrics": {}, "years": []}
 
+    metrics: Dict[str, Optional[float]] = {}
+    rev = data.get("rev") if isinstance(data.get("rev"), list) else []
+    ebitda = data.get("ebitda") if isinstance(data.get("ebitda"), list) else []
+    profit = data.get("profit") if isinstance(data.get("profit"), list) else []
 
-# ==========================================================
-# HEADER / FOOTER DRAWING
-# ==========================================================
+    if len(rev) >= 3 and all(value is not None for value in rev[:3]):
+        r0, r1, r2 = rev[:3]
+        metrics["rev_growth_y1"] = ((r1 - r0) / r0) if r0 else None
+        metrics["rev_growth_y2"] = ((r2 - r1) / r1) if r1 else None
+        metrics["rev_cagr"] = ((r2 / r0) ** (1 / 2) - 1) if r0 and r2 >= 0 else None
 
-def _draw_header_footer(
-    canvas,
-    doc,
-    brand_mode: str,
-    title_text: str
-):
+    if len(ebitda) >= 3 and len(rev) >= 3 and ebitda[2] is not None and rev[2]:
+        metrics["ebitda_margin"] = ebitda[2] / rev[2]
+    if len(profit) >= 3 and len(rev) >= 3 and profit[2] is not None and rev[2]:
+        metrics["net_margin"] = profit[2] / rev[2]
 
-    w, h = A4
+    current_profit = profit[2] if len(profit) >= 3 else None
+    assets = data.get("assets")
+    equity = data.get("equity")
+    current_assets = data.get("current_assets")
+    current_liabilities = data.get("current_liabilities")
+    debt = data.get("debt")
+    ocf = data.get("ocf")
+    capex = data.get("capex")
 
-    # Brand colours
-    if (brand_mode or "").lower().startswith("chum"):
+    if current_profit is not None and assets:
+        metrics["roa"] = current_profit / assets
+    if current_profit is not None and equity:
+        metrics["roe"] = current_profit / equity
+    if current_assets is not None and current_liabilities:
+        metrics["current_ratio"] = current_assets / current_liabilities
+    if debt is not None and assets:
+        metrics["debt_ratio"] = debt / assets
+    if ocf is not None and capex is not None:
+        metrics["free_cash_flow"] = ocf - capex
 
-        brand = colors.HexColor("#0B5E4A")
-        accent = colors.HexColor("#E8F3EF")
-
-    else:
-
-        brand = colors.HexColor("#1F2937")
-        accent = colors.HexColor("#F3F4F6")
-
-    # Header band
-    canvas.saveState()
-
-    canvas.setFillColor(accent)
-
-    canvas.rect(
-        0,
-        h - 2.1 * cm,
-        w,
-        2.1 * cm,
-        fill=1,
-        stroke=0
+    has_three_years = (
+        len(rev) >= 3 and len(ebitda) >= 3 and len(profit) >= 3
+        and all(value is not None for value in rev[:3])
+        and all(value is not None for value in ebitda[:3])
+        and all(value is not None for value in profit[:3])
     )
 
-    # Logo
-    lp = _logo_path()
+    observations = []
+    cagr = metrics.get("rev_cagr")
+    if cagr is not None:
+        pct = cagr * 100.0
+        if pct > 0:
+            observations.append(f"Revenue recorded an estimated two-year CAGR of {pct:.2f}%, indicating growth across the supplied periods. Management should test the durability and profitability of the growth drivers.")
+        elif pct < 0:
+            observations.append(f"Revenue recorded an estimated two-year CAGR of {pct:.2f}%, indicating contraction across the supplied periods. Management should decompose the movement by product, customer, region and channel.")
+        else:
+            observations.append("Revenue was broadly flat across the supplied periods. Management should identify the drivers of the lack of growth.")
+    if metrics.get("ebitda_margin") is not None:
+        observations.append(f"The latest-period EBITDA margin calculated from the supplied figures is {metrics['ebitda_margin'] * 100.0:.2f}%. Compare this with the company's approved plan, historical performance and a verified peer benchmark before drawing a performance conclusion.")
+    if metrics.get("net_margin") is not None:
+        observations.append(f"The latest-period net profit margin calculated from the supplied figures is {metrics['net_margin'] * 100.0:.2f}%. Review the contribution of operating costs, finance costs and tax to the result.")
+    if metrics.get("current_ratio") is not None:
+        observations.append(f"The calculated current ratio is {metrics['current_ratio']:.2f}x. Interpret this alongside working-capital timing, cash availability and the maturity profile of current liabilities.")
+    if metrics.get("debt_ratio") is not None:
+        observations.append(f"Debt represents {metrics['debt_ratio'] * 100.0:.2f}% of the supplied asset value. Review debt maturities, interest costs, covenants and cash-flow capacity before assessing leverage risk.")
+    if metrics.get("free_cash_flow") is not None:
+        fcf = metrics["free_cash_flow"]
+        direction = "positive" if fcf > 0 else ("negative" if fcf < 0 else "neutral")
+        observations.append(f"Calculated free cash flow is {direction} at {_fmt_money(fcf)} (operating cash flow less capital expenditure). Reconcile this result to the cash-flow statement and planned investment programme.")
 
-    if os.path.exists(lp):
+    return {
+        "available": bool(data),
+        "data": data,
+        "metrics": metrics,
+        "observations": observations,
+        "years": ["Year -2", "Year -1", "Current year"] if has_three_years else [],
+    }
 
+
+def _build_benchmark_rows(industry: str, pillar_avgs: Dict[str, float], bhi: Any) -> List[Dict[str, Any]]:
+    if not compare_to_benchmark:
+        return []
+    values = dict(pillar_avgs or {})
+    number = _to_float(bhi)
+    if number is not None:
+        values["BHI"] = number
+    try:
+        rows = compare_to_benchmark(values, industry) or []
+        # The legacy benchmark helper returns every possible pillar and fills
+        # absent pillars with zero. Do not present those zeroes as observations.
+        return [row for row in rows if row.get("metric") in values]
+    except Exception:
+        return []
+
+
+def build_report_context(review_id: int) -> Dict[str, Any]:
+    """Load and interpret all saved information for one review."""
+    review = get_review_by_id(int(review_id))
+    if not review:
+        raise ValueError("Review not found. Please select an existing company review.")
+
+    company = _review_fields(review)
+    definitions = _load_kpi_definitions()
+    inputs = get_kpi_inputs(int(review_id)) or {}
+    score_rows = get_scores(int(review_id)) or []
+    kpi_rows = _build_kpi_rows(score_rows, inputs, definitions)
+
+    saved_summary = _load_score_summary(int(review_id))
+    pillar_avgs = saved_summary.get("pillar_averages") or _derive_pillar_averages(kpi_rows)
+    if not pillar_avgs:
+        pillar_avgs = _derive_pillar_averages(kpi_rows)
+
+    bhi = saved_summary.get("bhi")
+    if bhi is None:
+        bhi = round(sum(pillar_avgs.values()) / len(pillar_avgs), 2) if pillar_avgs else None
+
+    # Pull the same saved financial records that the Financial Analyzer writes.
+    financial_raw = _load_financial_payload(int(review_id))
+    financial_ai = _normalise_ai_payload(load_ai_report(int(review_id), "financial_analyzer") or {})
+    financial = _financial_analysis(financial_raw)
+
+    bhi_label, bhi_interpretation = _bhi_band(bhi)
+    scored_rows = [row for row in kpi_rows if _to_float(row.get("score")) is not None]
+    strong_rows = sorted(
+        [row for row in scored_rows if (_to_float(row.get("score")) or 0) >= 4.0],
+        key=lambda row: _to_float(row.get("score")) or 0,
+        reverse=True,
+    )
+    weak_rows = sorted(
+        [row for row in scored_rows if (_to_float(row.get("score")) or 0) <= 2.0],
+        key=lambda row: _to_float(row.get("score")) or 0,
+    )
+
+    swot = _build_swot(kpi_rows)
+    risks = _build_risk_register(kpi_rows)
+    investigations = _build_investigation_agenda(kpi_rows)
+    recommendations = _build_recommendations(kpi_rows)
+    benchmarks = _build_benchmark_rows(str(company.get("industry") or ""), pillar_avgs, bhi)
+
+    expected_kpis = len(definitions)
+    coverage_pct = (len(scored_rows) / expected_kpis * 100.0) if expected_kpis else None
+
+    if not scored_rows:
+        executive_summary = (
+            "No scored KPI records were available for this review. The report can show the company profile, "
+            "but a reliable Business Health assessment cannot be produced until KPI inputs are completed and scored."
+        )
+    else:
+        best_text = (
+            f"The strongest recorded KPI is {strong_rows[0]['name']} ({_to_float(strong_rows[0]['score']):.1f}/5.0)."
+            if strong_rows else "No KPI reached the strong-performance threshold of 4.0/5.0."
+        )
+        weak_text = (
+            f"The most material gaps are {', '.join(row['name'] for row in weak_rows[:3])}."
+            if weak_rows else "No KPI scored 2.0/5.0 or below."
+        )
+        executive_summary = (
+            f"{company['company_name']} operates in the {company['industry']} sector and has a Business Health Index "
+            f"of {_fmt_num(bhi, 2)}/5.0, classified as {bhi_label.lower()}. {best_text} {weak_text} "
+            f"Management should protect demonstrated strengths while prioritising evidence-led corrective action "
+            f"in the weakest KPI areas. The scores identify performance signals; they do not, on their own, establish root causes."
+        )
+
+    return {
+        "review": company,
+        "generated_at": datetime.now().strftime("%d %B %Y, %H:%M"),
+        "bhi": bhi,
+        "bhi_label": bhi_label,
+        "bhi_interpretation": bhi_interpretation,
+        "kpi_rows": kpi_rows,
+        "scored_kpi_count": len(scored_rows),
+        "expected_kpi_count": expected_kpis,
+        "coverage_pct": coverage_pct,
+        "pillar_averages": pillar_avgs,
+        "strong_kpis": strong_rows,
+        "weak_kpis": weak_rows,
+        "executive_summary": executive_summary,
+        "swot": swot,
+        "risks": risks,
+        "investigations": investigations,
+        "recommendations": recommendations,
+        "financial": financial,
+        "financial_ai": financial_ai,
+        "benchmarks": benchmarks,
+        "inputs": inputs,
+        "score_summary_created_at": saved_summary.get("created_at"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# ReportLab styling and visual components
+# ---------------------------------------------------------------------------
+
+def _styles(brand_mode: str) -> Dict[str, ParagraphStyle]:
+    base = getSampleStyleSheet()
+    brand = BRAND_GREEN if (brand_mode or "").lower().startswith("chum") else colors.HexColor("#263445")
+    return {
+        "title": ParagraphStyle(
+            "StratIQTitle", parent=base["Title"], fontName="Helvetica-Bold",
+            fontSize=23, leading=28, alignment=TA_CENTER, textColor=brand,
+            spaceAfter=12,
+        ),
+        "subtitle": ParagraphStyle(
+            "StratIQSubtitle", parent=base["Normal"], fontName="Helvetica",
+            fontSize=11, leading=16, alignment=TA_CENTER, textColor=MID_GREY,
+        ),
+        "h1": ParagraphStyle(
+            "StratIQH1", parent=base["Heading1"], fontName="Helvetica-Bold",
+            fontSize=15, leading=19, textColor=brand, spaceBefore=7, spaceAfter=8,
+        ),
+        "h2": ParagraphStyle(
+            "StratIQH2", parent=base["Heading2"], fontName="Helvetica-Bold",
+            fontSize=11, leading=14, textColor=BRAND_DARK, spaceBefore=5, spaceAfter=5,
+        ),
+        "body": ParagraphStyle(
+            "StratIQBody", parent=base["BodyText"], fontName="Helvetica",
+            fontSize=9.2, leading=13.2, textColor=DARK_TEXT, spaceAfter=5,
+        ),
+        "small": ParagraphStyle(
+            "StratIQSmall", parent=base["BodyText"], fontName="Helvetica",
+            fontSize=7.8, leading=10.5, textColor=MID_GREY, spaceAfter=3,
+        ),
+        "bullet": ParagraphStyle(
+            "StratIQBullet", parent=base["BodyText"], fontName="Helvetica",
+            fontSize=8.8, leading=12.5, leftIndent=10, firstLineIndent=-8,
+            textColor=DARK_TEXT, spaceAfter=4,
+        ),
+        "table": ParagraphStyle(
+            "StratIQTable", parent=base["BodyText"], fontName="Helvetica",
+            fontSize=7.4, leading=9.5, textColor=DARK_TEXT,
+        ),
+        "table_header": ParagraphStyle(
+            "StratIQTableHeader", parent=base["BodyText"], fontName="Helvetica-Bold",
+            fontSize=7.5, leading=9.5, textColor=colors.white,
+        ),
+        "callout": ParagraphStyle(
+            "StratIQCallout", parent=base["BodyText"], fontName="Helvetica-Bold",
+            fontSize=10, leading=14, textColor=BRAND_DARK, spaceAfter=4,
+        ),
+    }
+
+
+def _p(text: Any, style: ParagraphStyle) -> Paragraph:
+    return Paragraph(_paragraph_text(text), style)
+
+
+def _bullet(text: Any, styles: Dict[str, ParagraphStyle]) -> Paragraph:
+    return Paragraph(f"- {_paragraph_text(text)}", styles["bullet"])
+
+
+def _table(
+    headers: Sequence[str],
+    rows: Sequence[Sequence[Any]],
+    widths: Sequence[float],
+    styles: Dict[str, ParagraphStyle],
+    font_size: float = 7.4,
+    header_color: colors.Color = BRAND_GREEN,
+) -> Table:
+    header_cells = [Paragraph(_paragraph_text(value), styles["table_header"]) for value in headers]
+    body_style = ParagraphStyle(
+        f"StratIQCell{font_size}", parent=styles["table"], fontSize=font_size,
+        leading=font_size + 2.0,
+    )
+    data = [header_cells]
+    for row in rows:
+        data.append([
+            value if isinstance(value, Paragraph) else Paragraph(_paragraph_text(value), body_style)
+            for value in row
+        ])
+
+    tbl = Table(data, colWidths=list(widths), repeatRows=1, hAlign="LEFT")
+    tbl.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), header_color),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("GRID", (0, 0), (-1, -1), 0.35, BORDER),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, PALE_GREY]),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+    ]))
+    return tbl
+
+
+def _draw_header_footer(canvas, doc, brand_mode: str, title_text: str) -> None:
+    page_width, page_height = A4
+    brand = BRAND_GREEN if (brand_mode or "").lower().startswith("chum") else colors.HexColor("#263445")
+    canvas.saveState()
+    canvas.setFillColor(PALE_GREEN if (brand_mode or "").lower().startswith("chum") else PALE_GREY)
+    canvas.rect(0, page_height - 1.65 * cm, page_width, 1.65 * cm, fill=1, stroke=0)
+
+    logo_path = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
+    if logo_path.exists():
         try:
-
+            logo = Image(str(logo_path))
+            target_height = 1.05 * cm
+            logo.drawHeight = target_height
+            logo.drawWidth = logo.imageWidth * target_height / logo.imageHeight
+            max_width = 3.4 * cm
+            if logo.drawWidth > max_width:
+                logo.drawWidth = max_width
+                logo.drawHeight = logo.imageHeight * max_width / logo.imageWidth
             canvas.drawImage(
-                lp,
-                1.2 * cm,
-                h - 1.75 * cm,
-                width=3.0 * cm,
-                height=1.2 * cm,
-                mask="auto"
+                str(logo_path), 1.1 * cm, page_height - 1.35 * cm,
+                width=logo.drawWidth, height=logo.drawHeight, mask="auto",
             )
-
         except Exception:
             pass
 
-    # Report title
     canvas.setFillColor(brand)
-
-    canvas.setFont("Helvetica-Bold", 12)
-
-    canvas.drawString(
-        4.6 * cm,
-        h - 1.25 * cm,
-        title_text
-    )
-
-    # Footer
-    canvas.setFillColor(
-        colors.HexColor("#6B7280")
-    )
-
-    canvas.setFont("Helvetica", 9)
-
-    canvas.drawString(
-        1.2 * cm,
-        1.0 * cm,
-        "© Chumcred Consulting | Confidential"
-    )
-
-    canvas.drawRightString(
-        w - 1.2 * cm,
-        1.0 * cm,
-        f"Page {doc.page}"
-    )
-
+    canvas.setFont("Helvetica-Bold", 8.5)
+    canvas.drawRightString(page_width - 1.1 * cm, page_height - 0.95 * cm, title_text[:72])
+    canvas.setStrokeColor(BORDER)
+    canvas.setLineWidth(0.4)
+    canvas.line(1.1 * cm, 1.35 * cm, page_width - 1.1 * cm, 1.35 * cm)
+    canvas.setFillColor(MID_GREY)
+    canvas.setFont("Helvetica", 7.5)
+    canvas.drawString(1.1 * cm, 0.9 * cm, "Chumcred Consulting | Confidential")
+    canvas.drawRightString(page_width - 1.1 * cm, 0.9 * cm, f"Page {doc.page}")
     canvas.restoreState()
 
 
-# ==========================================================
-# MAIN PDF EXPORT FUNCTION
-# CALLED BY THE SCORING DASHBOARD
-# ==========================================================
+def _pillar_chart(pillar_averages: Dict[str, float]) -> Optional[io.BytesIO]:
+    if not pillar_averages:
+        return None
+    ordered = sorted(pillar_averages.items(), key=lambda item: item[1])
+    labels = [name.title() for name, _ in ordered]
+    values = [float(value) for _, value in ordered]
+    fig, ax = plt.subplots(figsize=(7.4, max(2.3, 0.48 * len(labels))))
+    ax.barh(labels, values, color="#0B5E4A", height=0.58)
+    ax.set_xlim(0, 5)
+    ax.set_xlabel("Score (1-5)")
+    ax.set_xticks([0, 1, 2, 3, 4, 5])
+    ax.grid(axis="x", linestyle="--", alpha=0.25)
+    ax.set_axisbelow(True)
+    for index, value in enumerate(values):
+        ax.text(min(value + 0.08, 4.72), index, f"{value:.2f}", va="center", fontsize=9)
+    fig.tight_layout()
+    output = io.BytesIO()
+    fig.savefig(output, format="png", dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    output.seek(0)
+    return output
 
-def export_report_to_pdf(
-    review_id: int,
-    brand_mode: str = "Chumcred"
-) -> bytes:
 
-    """
-    Generates the Business Performance Diagnostic Report.
+def _financial_chart(financial: Dict[str, Any]) -> Optional[io.BytesIO]:
+    data = financial.get("data") or {}
+    rev = data.get("rev")
+    if not isinstance(rev, list) or len(rev) < 3:
+        return None
+    ebitda = data.get("ebitda") if isinstance(data.get("ebitda"), list) else []
+    profit = data.get("profit") if isinstance(data.get("profit"), list) else []
+    labels = ["Year -2", "Year -1", "Current year"]
+    fig, ax = plt.subplots(figsize=(7.2, 3.2))
+    ax.plot(labels, rev[:3], marker="o", linewidth=2.2, label="Revenue")
+    if len(ebitda) >= 3:
+        ax.plot(labels, ebitda[:3], marker="o", linewidth=1.8, label="EBITDA")
+    if len(profit) >= 3:
+        ax.plot(labels, profit[:3], marker="o", linewidth=1.8, label="Net profit")
+    ax.set_ylabel("Amount (NGN)")
+    ax.grid(axis="y", linestyle="--", alpha=0.25)
+    ax.legend(frameon=False, loc="best")
+    fig.tight_layout()
+    output = io.BytesIO()
+    fig.savefig(output, format="png", dpi=180, bbox_inches="tight")
+    plt.close(fig)
+    output.seek(0)
+    return output
 
-    Returns:
-        PDF document as bytes.
 
-    The Scoring Dashboard calls:
+def _add_section(story: List[Any], title: str, styles: Dict[str, ParagraphStyle]) -> None:
+    story.append(Paragraph(_paragraph_text(title), styles["h1"]))
+    story.append(Spacer(1, 0.08 * cm))
 
-        export_report_to_pdf(
-            review_id,
-            brand_mode=...
-        )
-    """
 
-    # ------------------------------------------------------
-    # LOAD REVIEW
-    # ------------------------------------------------------
+def _build_roadmap(recommendations: Sequence[Dict[str, str]]) -> List[Dict[str, str]]:
+    critical = [item for item in recommendations if item.get("priority") in ("Critical", "High")]
+    moderate = [item for item in recommendations if item.get("priority") in ("Medium", "Monitor")]
 
-    review = get_review_by_id(int(review_id))
+    immediate_focus = "; ".join(item.get("area", "") for item in critical[:4]) or "Validate the KPI baseline, confirm data completeness and assign executive owners."
+    implementation_focus = "; ".join(item.get("area", "") for item in moderate[:4]) or "Implement agreed corrective actions and establish monthly performance tracking."
 
-    if not review:
-        raise ValueError("Review not found.")
+    return [
+        {
+            "period": "Days 0-30 | Diagnose and mobilise",
+            "activities": f"Validate source data and scoring definitions; conduct root-cause reviews; assign accountable owners; agree baseline measures and intervention plans. Priority areas: {immediate_focus}",
+            "owner": "CEO / Executive Management with relevant functional heads",
+            "evidence_of_completion": "Validated baseline, documented root-cause findings, approved owners and dated action plans.",
+        },
+        {
+            "period": "Days 31-60 | Implement and control",
+            "activities": f"Implement corrective interventions; strengthen relevant operating controls; monitor leading indicators and report exceptions. Focus areas: {implementation_focus}",
+            "owner": "Functional owners with Finance / Strategy oversight",
+            "evidence_of_completion": "Interventions in progress, monthly KPI dashboard updated, material exceptions escalated.",
+        },
+        {
+            "period": "Days 61-90 | Measure and institutionalise",
+            "activities": "Reassess affected KPIs using the same definitions; compare results with the validated baseline; confirm which interventions worked; revise or close actions; and present outcomes to management.",
+            "owner": "Executive Management and KPI owners",
+            "evidence_of_completion": "Updated KPI scores, documented outcome review, closed or re-baselined actions and next-quarter priorities.",
+        },
+    ]
 
-    company_name = (
-        _row_get(review, "company_name")
-        or (
-            review[1]
-            if isinstance(review, (list, tuple))
-            and len(review) > 1
-            else "Company"
-        )
-    )
 
-    industry = (
-        _row_get(review, "industry")
-        or (
-            review[2]
-            if isinstance(review, (list, tuple))
-            and len(review) > 2
-            else ""
-        )
-    )
+# ---------------------------------------------------------------------------
+# PDF assembly
+# ---------------------------------------------------------------------------
 
-    created_at = (
-        _row_get(review, "created_at")
-        or (
-            review[3]
-            if isinstance(review, (list, tuple))
-            and len(review) > 3
-            else ""
-        )
-    )
+def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
+    styles = _styles(brand_mode)
+    review = context["review"]
+    company = review.get("company_name") or "Company"
+    industry = review.get("industry") or "Not specified"
+    bhi = context.get("bhi")
+    pillar_averages = context.get("pillar_averages") or {}
+    kpi_rows = context.get("kpi_rows") or []
+    financial = context.get("financial") or {"available": False}
+    financial_ai = context.get("financial_ai") or {"insights": [], "alerts": []}
+    recommendations = context.get("recommendations") or []
+    risks = context.get("risks") or []
 
-    # ------------------------------------------------------
-    # LOAD KPI DEFINITIONS
-    # ------------------------------------------------------
-
-    kpi_defs: Dict[str, Dict[str, Any]] = {}
-
-    if load_kpis:
-
-        try:
-            kpi_defs = load_kpis() or {}
-
-        except Exception:
-            kpi_defs = {}
-
-    # ------------------------------------------------------
-    # LOAD FINANCIAL DATA
-    # ------------------------------------------------------
-
-    inputs = (
-        get_kpi_inputs(int(review_id)) or {}
-    )
-
-    score_rows = (
-        get_scores(int(review_id)) or []
-    )
-
-    # ------------------------------------------------------
-    # BUILD KPI SCORE STRUCTURES
-    # ------------------------------------------------------
-
-    kpi_scores: Dict[str, Dict[str, Any]] = {}
-
-    for r in score_rows:
-
-        kpi_id = _row_get(r, "kpi_id") or ""
-
-        if not kpi_id:
-            continue
-
-        kpi_scores[kpi_id] = {
-
-            "raw_value": _row_get(
-                r,
-                "raw_value",
-                inputs.get(kpi_id, 0.0)
-            ),
-
-            "score": _row_get(
-                r,
-                "score",
-                0
-            ),
-
-            "pillar": _row_get(
-                r,
-                "pillar",
-                kpi_defs.get(kpi_id, {}).get(
-                    "pillar",
-                    ""
-                )
-            ),
-        }
-
-    # ------------------------------------------------------
-    # CALCULATE PILLAR AVERAGES AND BHI
-    # ------------------------------------------------------
-
-    pillar_map: Dict[str, List[float]] = {}
-
-    all_scores: List[float] = []
-
-    for k, info in kpi_scores.items():
-
-        try:
-            s = float(info.get("score", 0))
-
-        except Exception:
-            s = 0.0
-
-        pillar = _safe_str(
-            info.get("pillar", "")
-        )
-
-        if pillar:
-
-            pillar_map.setdefault(
-                pillar,
-                []
-            ).append(s)
-
-        all_scores.append(s)
-
-    pillar_avgs = {
-        p: _mean(vals)
-        for p, vals in pillar_map.items()
-    }
-
-    bhi = (
-        _mean(list(pillar_avgs.values()))
-        if pillar_avgs
-        else _mean(all_scores)
-    )
-
-    # ------------------------------------------------------
-    # LOAD FINANCIAL ANALYZER AI NARRATIVE
-    # ------------------------------------------------------
-
-    fin_ai_text = load_financial_ai_report(
-        int(review_id)
-    )
-
-    # ======================================================
-    # REPORT STYLES
-    # ======================================================
-
-    styles = getSampleStyleSheet()
-
-    styles.add(
-        ParagraphStyle(
-            name="TitleCenter",
-            parent=styles["Title"],
-            alignment=TA_CENTER,
-            fontSize=20,
-            leading=24,
-            spaceAfter=12,
-        )
-    )
-
-    styles.add(
-        ParagraphStyle(
-            name="H1",
-            parent=styles["Heading1"],
-            fontSize=14,
-
-            textColor=(
-                colors.HexColor("#0B5E4A")
-                if (brand_mode or "").lower().startswith("chum")
-                else colors.HexColor("#111827")
-            ),
-
-            spaceBefore=8,
-            spaceAfter=8,
-        )
-    )
-
-    styles.add(
-        ParagraphStyle(
-            name="Body",
-            parent=styles["BodyText"],
-            fontSize=10.5,
-            leading=14,
-        )
-    )
-
-    styles.add(
-        ParagraphStyle(
-            name="Small",
-            parent=styles["BodyText"],
-            fontSize=9,
-            leading=12,
-            textColor=colors.HexColor("#374151"),
-        )
-    )
-
-    # ======================================================
-    # BUILD DOCUMENT
-    # ======================================================
-
-    buf = io.BytesIO()
-
+    buffer = io.BytesIO()
     doc = SimpleDocTemplate(
-
-        buf,
-
+        buffer,
         pagesize=A4,
-
-        leftMargin=1.4 * cm,
-
-        rightMargin=1.4 * cm,
-
-        topMargin=2.5 * cm,
-
-        bottomMargin=1.6 * cm,
-
-        title=f"{company_name} Diagnostic Report",
-
+        leftMargin=1.45 * cm,
+        rightMargin=1.45 * cm,
+        topMargin=2.15 * cm,
+        bottomMargin=1.75 * cm,
+        title=f"{company} - Executive Business Diagnostic Report",
         author="Chumcred Consulting",
+        subject="Business health assessment, performance risks and management advisory",
     )
-
-    def on_first_page(canvas, doc_):
-
-        _draw_header_footer(
-            canvas,
-            doc_,
-            brand_mode,
-            "BUSINESS PERFORMANCE DIAGNOSTIC REPORT"
-        )
-
-    def on_later_pages(canvas, doc_):
-
-        _draw_header_footer(
-            canvas,
-            doc_,
-            brand_mode,
-            "BUSINESS PERFORMANCE DIAGNOSTIC REPORT"
-        )
 
     story: List[Any] = []
 
-    # ======================================================
-    # PAGE 1: COVER
-    # ======================================================
-
-    story.append(
-        Spacer(1, 2.0 * cm)
-    )
-
-    story.append(
-        Paragraph(
-            "BUSINESS PERFORMANCE<br/>DIAGNOSTIC REPORT",
-            styles["TitleCenter"]
-        )
-    )
-
-    story.append(
-        Spacer(1, 0.6 * cm)
-    )
-
-    story.append(
-        Paragraph(
-            f"<b>{company_name}</b>",
-            styles["Heading2"]
-        )
-    )
-
-    story.append(
-        Paragraph(
-            f"Industry: {_safe_str(industry)}",
-            styles["Body"]
-        )
-    )
-
-    story.append(
-        Paragraph(
-            f"Report Date: {datetime.now().strftime('%d %b %Y')}",
-            styles["Body"]
-        )
-    )
-
-    if created_at:
-
-        story.append(
-            Paragraph(
-                f"Review Created: {_safe_str(created_at)}",
-                styles["Small"]
-            )
-        )
-
-    story.append(
-        Spacer(1, 6.0 * cm)
-    )
-
-    story.append(
-        Paragraph(
-            "Prepared by: <b>Chumcred Consulting</b>"
-            "<br/>Confidential | For internal strategic use only",
-            styles["Small"]
-        )
-    )
-
-    story.append(PageBreak())
-
-    # ======================================================
-    # PAGE 2: EXECUTIVE SUMMARY + FINANCIAL AI
-    # ======================================================
-
-    story.append(
-        Paragraph(
-            "Executive Summary",
-            styles["H1"]
-        )
-    )
-
-    story.append(
-        Paragraph(
-            "This report summarizes your KPI scoring results, "
-            "pillar performance, and overall Business Health Index (BHI). "
-            "It highlights strengths, gaps, and practical actions "
-            "to improve business performance.",
-            styles["Body"]
-        )
-    )
-
-    story.append(
-        Spacer(1, 0.3 * cm)
-    )
-
-    story.append(
-        Paragraph(
-            "What is the Business Health Index (BHI)?",
-            styles["H1"]
-        )
-    )
-
-    story.append(
-        Paragraph(
-            "BHI is a single indicator (derived from pillar averages "
-            "and KPI scores) that shows how healthy the business is "
-            "across Financial, Customer, Operations, and People pillars. "
-            "A higher score indicates stronger overall performance.",
-            styles["Body"]
-        )
-    )
-
-    story.append(
-        Spacer(1, 0.4 * cm)
-    )
-
-    # Financial AI narrative
-    story.append(
-        Paragraph(
-            "Financial Analyzer — AI Insights",
-            styles["H1"]
-        )
-    )
-
-    if fin_ai_text:
-
-        for para in [
-            p.strip()
-            for p in fin_ai_text.split("\n")
-            if p.strip()
-        ]:
-
-            story.append(
-                Paragraph(
-                    f"• {para}",
-                    styles["Body"]
-                )
-            )
-
-    else:
-
-        story.append(
-            Paragraph(
-                "No Financial Analyzer AI narrative found yet. "
-                "Run Financial Analyzer → Analyze Financials "
-                "to generate insights.",
-                styles["Small"]
-            )
-        )
-
-    story.append(PageBreak())
-
-    # ======================================================
-    # PAGE 3: KPI SCORECARD + PILLARS + BHI
-    # ======================================================
-
-    story.append(
-        Paragraph(
-            "Performance Snapshot",
-            styles["H1"]
-        )
-    )
-
-    story.append(
-        Spacer(1, 0.2 * cm)
-    )
-
-    story.append(
-        Paragraph(
-            f"<b>Business Health Index (BHI):</b> "
-            f"{_fmt_num(bhi, 2)} / 5.00",
-            styles["Body"]
-        )
-    )
-
-    story.append(
-        Spacer(1, 0.2 * cm)
-    )
-
-    # ------------------------------------------------------
-    # PILLAR AVERAGES TABLE
-    # ------------------------------------------------------
-
-    if pillar_avgs:
-
-        pillar_table_data = [
-            ["Pillar", "Average Score (1–5)"]
-        ]
-
-        for p in sorted(pillar_avgs.keys()):
-
-            pillar_table_data.append(
-                [
-                    p,
-                    _fmt_num(pillar_avgs[p], 2)
-                ]
-            )
-
-        t = Table(
-            pillar_table_data,
-            colWidths=[
-                8.5 * cm,
-                6.0 * cm
-            ]
-        )
-
-        t.setStyle(
-            TableStyle([
-
-                (
-                    "BACKGROUND",
-                    (0, 0),
-                    (-1, 0),
-
-                    (
-                        colors.HexColor("#0B5E4A")
-                        if (brand_mode or "").lower().startswith("chum")
-                        else colors.HexColor("#111827")
-                    )
-                ),
-
-                (
-                    "TEXTCOLOR",
-                    (0, 0),
-                    (-1, 0),
-                    colors.white
-                ),
-
-                (
-                    "FONTNAME",
-                    (0, 0),
-                    (-1, 0),
-                    "Helvetica-Bold"
-                ),
-
-                (
-                    "FONTSIZE",
-                    (0, 0),
-                    (-1, 0),
-                    10
-                ),
-
-                (
-                    "GRID",
-                    (0, 0),
-                    (-1, -1),
-                    0.5,
-                    colors.HexColor("#D1D5DB")
-                ),
-
-                (
-                    "BACKGROUND",
-                    (0, 1),
-                    (-1, -1),
-                    colors.HexColor("#F9FAFB")
-                ),
-
-                (
-                    "FONTSIZE",
-                    (0, 1),
-                    (-1, -1),
-                    9.5
-                ),
-
-                (
-                    "ALIGN",
-                    (1, 1),
-                    (1, -1),
-                    "RIGHT"
-                ),
-
-                (
-                    "PADDING",
-                    (0, 0),
-                    (-1, -1),
-                    6
-                ),
-
-            ])
-        )
-
-        story.append(
-            KeepTogether([
-                Paragraph(
-                    "Pillar Averages",
-                    styles["H1"]
-                ),
-                t
-            ])
-        )
-
-        story.append(
-            Spacer(1, 0.4 * cm)
-        )
-
-    # ------------------------------------------------------
-    # KPI PERFORMANCE TABLE
-    # ------------------------------------------------------
-
-    story.append(
-        Paragraph(
-            "KPI Performance Table",
-            styles["H1"]
-        )
-    )
-
-    table_data = [
-        ["Pillar", "KPI", "Value", "Score"]
-    ]
-
-    # Prefer scored KPIs.
-    # Otherwise fall back to raw inputs.
-
-    keys = (
-        list(kpi_scores.keys())
-        if kpi_scores
-        else list(inputs.keys())
-    )
-
-    for kpi_id in keys:
-
-        cfg = kpi_defs.get(
-            kpi_id,
-            {}
-        )
-
-        kpi_name = cfg.get(
-            "name",
-            kpi_id
-        )
-
-        pillar = (
-            kpi_scores.get(kpi_id, {}).get("pillar")
-            or cfg.get("pillar")
-            or ""
-        )
-
-        raw_val = (
-            kpi_scores.get(kpi_id, {}).get(
-                "raw_value",
-                inputs.get(kpi_id, 0.0)
-            )
-        )
-
-        score = (
-            kpi_scores.get(kpi_id, {}).get(
-                "score",
-                ""
-            )
-        )
-
-        table_data.append([
-
-            _safe_str(pillar),
-
-            f"{kpi_name} ({kpi_id})",
-
-            _fmt_num(raw_val, 2),
-
-            _safe_str(score),
-
-        ])
-
-    kpi_table = Table(
-
-        table_data,
-
-        colWidths=[
-            3.2 * cm,
-            8.1 * cm,
-            3.0 * cm,
-            2.2 * cm
-        ]
-    )
-
-    kpi_table.setStyle(
-        TableStyle([
-
-            (
-                "BACKGROUND",
-                (0, 0),
-                (-1, 0),
-
-                (
-                    colors.HexColor("#0B5E4A")
-                    if (brand_mode or "").lower().startswith("chum")
-                    else colors.HexColor("#111827")
-                )
-            ),
-
-            (
-                "TEXTCOLOR",
-                (0, 0),
-                (-1, 0),
-                colors.white
-            ),
-
-            (
-                "FONTNAME",
-                (0, 0),
-                (-1, 0),
-                "Helvetica-Bold"
-            ),
-
-            (
-                "FONTSIZE",
-                (0, 0),
-                (-1, 0),
-                9.5
-            ),
-
-            (
-                "GRID",
-                (0, 0),
-                (-1, -1),
-                0.5,
-                colors.HexColor("#D1D5DB")
-            ),
-
-            (
-                "FONTSIZE",
-                (0, 1),
-                (-1, -1),
-                9
-            ),
-
-            (
-                "BACKGROUND",
-                (0, 1),
-                (-1, -1),
-                colors.HexColor("#FFFFFF")
-            ),
-
-            (
-                "VALIGN",
-                (0, 0),
-                (-1, -1),
-                "TOP"
-            ),
-
-            (
-                "ALIGN",
-                (2, 1),
-                (3, -1),
-                "RIGHT"
-            ),
-
-            (
-                "PADDING",
-                (0, 0),
-                (-1, -1),
-                6
-            ),
-
-        ])
-    )
-
-    story.append(kpi_table)
-
-    story.append(PageBreak())
-
-    # ======================================================
-    # PAGE 4: SWOT ANALYSIS
-    # ======================================================
-
-    story.append(
-        Paragraph(
-            "SWOT Analysis",
-            styles["H1"]
-        )
-    )
-
-    # Derive SWOT from KPI scores
-
-    scored_items = []
-
-    for kpi_id, info in kpi_scores.items():
-
-        cfg = kpi_defs.get(
-            kpi_id,
-            {}
-        )
-
-        name = cfg.get(
-            "name",
-            kpi_id
-        )
-
+    # 1. Cover
+    story.append(Spacer(1, 1.5 * cm))
+    logo_path = Path(__file__).resolve().parents[1] / "assets" / "logo.png"
+    if logo_path.exists():
         try:
-
-            s = float(
-                info.get("score", 0)
-            )
-
+            logo = Image(str(logo_path))
+            target_height = 2.0 * cm
+            logo.drawHeight = target_height
+            logo.drawWidth = logo.imageWidth * target_height / logo.imageHeight
+            if logo.drawWidth > 5.2 * cm:
+                logo.drawWidth = 5.2 * cm
+                logo.drawHeight = logo.imageHeight * 5.2 * cm / logo.imageWidth
+            logo.hAlign = "CENTER"
+            story.append(logo)
         except Exception:
-
-            s = 0.0
-
-        scored_items.append(
-            (
-                s,
-                kpi_id,
-                name,
-                info.get("pillar", "")
-            )
-        )
-
-    scored_items.sort(
-        reverse=True,
-        key=lambda x: x[0]
-    )
-
-    strengths = scored_items[:2]
-
-    weaknesses = (
-        list(reversed(scored_items[-2:]))
-        if len(scored_items) >= 2
-        else scored_items
-    )
-
-    # ------------------------------------------------------
-    # BULLET HELPER
-    # ------------------------------------------------------
-
-    def _bullet(items: List[str]) -> List[Any]:
-
-        out = []
-
-        for it in items:
-
-            out.append(
-                Paragraph(
-                    f"• {it}",
-                    styles["Body"]
-                )
-            )
-
-        return out
-
-    # ------------------------------------------------------
-    # STRENGTHS
-    # ------------------------------------------------------
-
-    strengths_txt = []
-
-    for s, k, name, p in strengths:
-
-        strengths_txt.append(
-            f"Strong performance in {name} "
-            f"({k}) — score {s:.0f} ({p})."
-        )
-
-    # ------------------------------------------------------
-    # WEAKNESSES
-    # ------------------------------------------------------
-
-    weaknesses_txt = []
-
-    for s, k, name, p in weaknesses:
-
-        weaknesses_txt.append(
-            f"Improvement needed in {name} "
-            f"({k}) — score {s:.0f} ({p})."
-        )
-
-    # ------------------------------------------------------
-    # OPPORTUNITIES
-    # ------------------------------------------------------
-
-    opp_txt = [
-
-        "Use targeted initiatives to lift weak KPIs "
-        "by 1–2 score bands over the next quarter.",
-
-        "Automate tracking and monthly review cadence "
-        "to improve consistency of execution.",
-
-    ]
-
-    # ------------------------------------------------------
-    # THREATS
-    # ------------------------------------------------------
-
-    threat_txt = [
-
-        "Weak customer/operations performance can reduce "
-        "profitability and growth if not addressed quickly.",
-
-        "Talent attrition or skill gaps may slow execution "
-        "if People pillar is not stabilized.",
-
-    ]
-
-    # ------------------------------------------------------
-    # DISPLAY SWOT
-    # ------------------------------------------------------
-
-    story.append(
-        Paragraph(
-            "<b>Strengths</b>",
-            styles["Body"]
-        )
-    )
-
-    story.extend(
-        _bullet(
-            strengths_txt or [
-                "No scored strengths available yet."
-            ]
-        )
-    )
-
-    story.append(
-        Spacer(1, 0.2 * cm)
-    )
-
-    story.append(
-        Paragraph(
-            "<b>Weaknesses</b>",
-            styles["Body"]
-        )
-    )
-
-    story.extend(
-        _bullet(
-            weaknesses_txt or [
-                "No scored weaknesses available yet."
-            ]
-        )
-    )
-
-    story.append(
-        Spacer(1, 0.2 * cm)
-    )
-
-    story.append(
-        Paragraph(
-            "<b>Opportunities</b>",
-            styles["Body"]
-        )
-    )
-
-    story.extend(
-        _bullet(opp_txt)
-    )
-
-    story.append(
-        Spacer(1, 0.2 * cm)
-    )
-
-    story.append(
-        Paragraph(
-            "<b>Threats</b>",
-            styles["Body"]
-        )
-    )
-
-    story.extend(
-        _bullet(threat_txt)
-    )
-
+            pass
+    story.append(Spacer(1, 1.0 * cm))
+    story.append(Paragraph("CHUMCRED BUSINESS ADVISORY", styles["subtitle"]))
+    story.append(Spacer(1, 0.25 * cm))
+    story.append(Paragraph("Data-Driven Strategy &amp; Performance Advisory", styles["subtitle"]))
+    story.append(Spacer(1, 1.2 * cm))
+    story.append(Paragraph("EXECUTIVE BUSINESS<br/>DIAGNOSTIC &amp; ADVISORY REPORT", styles["title"]))
+    story.append(Spacer(1, 0.8 * cm))
+    story.append(Paragraph(_paragraph_text(company), ParagraphStyle(
+        "CoverCompany", parent=styles["title"], fontSize=18, leading=23,
+    )))
+    story.append(Spacer(1, 0.35 * cm))
+    story.append(Paragraph(f"Industry: {_paragraph_text(industry)}", styles["subtitle"]))
+    story.append(Paragraph(f"Review ID: {_paragraph_text(review.get('id'))}", styles["subtitle"]))
+    story.append(Paragraph(f"Report generated: {_paragraph_text(context.get('generated_at'))}", styles["subtitle"]))
+    if review.get("created_at"):
+        story.append(Paragraph(f"Review created: {_paragraph_text(review.get('created_at'))}", styles["subtitle"]))
+    story.append(Spacer(1, 4.4 * cm))
+    story.append(Paragraph(
+        "Prepared by <b>Chumcred Consulting</b><br/>CONFIDENTIAL - For authorised management and board use only",
+        styles["subtitle"],
+    ))
     story.append(PageBreak())
 
-    # ======================================================
-    # PAGE 5: ACTIONS / RECOMMENDATIONS
-    # ======================================================
+    # 2. Executive intelligence summary
+    _add_section(story, "1. Executive Intelligence Summary", styles)
+    story.append(_p(context.get("executive_summary"), styles["body"]))
+    story.append(Spacer(1, 0.2 * cm))
 
-    story.append(
-        Paragraph(
-            "Recommendations & Action Plan",
-            styles["H1"]
-        )
-    )
+    summary_rows = [
+        ["Business Health Index", f"{_fmt_num(bhi, 2)} / 5.00", "Overall classification", context.get("bhi_label", "Not available")],
+        ["Scored KPIs", str(context.get("scored_kpi_count", 0)), "Defined KPIs", str(context.get("expected_kpi_count", 0))],
+        ["Pillars assessed", str(len(pillar_averages)), "KPI coverage", _fmt_percent(context.get("coverage_pct"), 1)],
+        ["Priority weaknesses", str(len(context.get("weak_kpis", []))), "Strong KPIs", str(len(context.get("strong_kpis", [])))],
+    ]
+    summary_table = Table(summary_rows, colWidths=[4.0 * cm, 4.8 * cm, 4.0 * cm, 4.5 * cm])
+    summary_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), PALE_GREEN),
+        ("BACKGROUND", (2, 0), (2, -1), PALE_GREY),
+        ("TEXTCOLOR", (0, 0), (-1, -1), DARK_TEXT),
+        ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+        ("FONTNAME", (2, 0), (2, -1), "Helvetica-Bold"),
+        ("GRID", (0, 0), (-1, -1), 0.4, BORDER),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.2),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("PADDING", (0, 0), (-1, -1), 7),
+    ]))
+    story.append(summary_table)
+    story.append(Spacer(1, 0.35 * cm))
+    story.append(Paragraph("Management interpretation", styles["h2"]))
+    story.append(_p(context.get("bhi_interpretation"), styles["body"]))
 
-    recs = []
+    if context.get("strong_kpis"):
+        story.append(Paragraph("Relative strengths", styles["h2"]))
+        for row in context["strong_kpis"][:3]:
+            story.append(_bullet(
+                f"{row['name']} ({row['pillar']}) scored {_fmt_num(row['score'], 1)}/5.0. "
+                "Management should understand and preserve the practices supporting this result.", styles
+            ))
+    if context.get("weak_kpis"):
+        story.append(Paragraph("Immediate management attention", styles["h2"]))
+        for row in context["weak_kpis"][:4]:
+            story.append(_bullet(
+                f"{row['name']} ({row['pillar']}) scored {_fmt_num(row['score'], 1)}/5.0 and should be included in the first corrective-action review.", styles
+            ))
+    story.append(PageBreak())
 
-    if weaknesses:
+    # 3. Business health and pillar performance
+    _add_section(story, "2. Business Health and Pillar Performance", styles)
+    story.append(_p(
+        "The pillar results below are calculated from the KPI scores saved against this review. "
+        "A pillar average is the arithmetic mean of its scored KPIs. The report uses the BHI saved by the Scoring Dashboard where available.",
+        styles["body"],
+    ))
+    pillar_rows = []
+    for pillar, score in sorted(pillar_averages.items(), key=lambda item: item[1]):
+        band, interpretation = _score_band(score)
+        count = sum(1 for row in kpi_rows if row["pillar"] == pillar and _to_float(row.get("score")) is not None)
+        pillar_rows.append([pillar.title(), f"{score:.2f}/5.00", band, str(count), interpretation])
+    if pillar_rows:
+        story.append(_table(
+            ["Pillar", "Average score", "Assessment", "KPIs", "Management interpretation"],
+            pillar_rows,
+            [2.6 * cm, 2.3 * cm, 2.5 * cm, 1.2 * cm, 8.7 * cm],
+            styles,
+            font_size=7.0,
+        ))
+        story.append(Spacer(1, 0.35 * cm))
+        chart = _pillar_chart(pillar_averages)
+        if chart:
+            story.append(Image(chart, width=16.8 * cm, height=8.2 * cm, kind="proportional"))
+    else:
+        story.append(_p("No pillar averages are available for this review.", styles["body"]))
 
-        for s, k, name, p in weaknesses:
+    story.append(Paragraph("Pillar-by-pillar diagnostic observations", styles["h2"]))
+    if pillar_averages:
+        for pillar, score in sorted(pillar_averages.items(), key=lambda item: item[1]):
+            band, interpretation = _score_band(score)
+            related = [row for row in kpi_rows if row["pillar"] == pillar]
+            drivers = ", ".join(
+                f"{row['name']} ({_fmt_num(row['score'], 1)}/5)" for row in related
+            ) or "No individual KPI detail was saved."
+            story.append(_bullet(
+                f"{pillar.title()}: {score:.2f}/5.00 ({band}). {interpretation} "
+                f"Recorded KPI evidence: {drivers}.", styles
+            ))
+    else:
+        story.append(_bullet("Pillar-level interpretation is unavailable because no scored KPIs were found.", styles))
+    story.append(PageBreak())
 
-            recs.append(
-                f"Create a 30–60 day improvement plan "
-                f"for {name} ({k}) under the {p} pillar."
-            )
+    # 4. KPI scorecard
+    _add_section(story, "3. Detailed KPI Performance Scorecard", styles)
+    story.append(_p(
+        "This scorecard connects each recorded KPI result to its pillar, underlying input value where supplied, "
+        "configured scoring direction and score-band interpretation. A score is a screening signal and does not establish root cause.",
+        styles["body"],
+    ))
+    kpi_table_rows = []
+    for row in kpi_rows:
+        band, interpretation = _score_band(row.get("score"))
+        kpi_table_rows.append([
+            row["name"],
+            row["pillar"].title(),
+            _format_kpi_value(row.get("value"), row.get("unit")),
+            _fmt_num(row.get("score"), 1) if row.get("score") is not None else "Not scored",
+            band,
+            row.get("direction", "Not specified").replace("_", " ").title(),
+        ])
+    if kpi_table_rows:
+        story.append(_table(
+            ["KPI", "Pillar", "Recorded value", "Score", "Assessment", "Scoring direction"],
+            kpi_table_rows,
+            [4.0 * cm, 2.3 * cm, 2.6 * cm, 1.4 * cm, 2.6 * cm, 3.8 * cm],
+            styles,
+            font_size=6.9,
+        ))
+        story.append(Spacer(1, 0.3 * cm))
+        for row in sorted(kpi_rows, key=lambda item: (_to_float(item.get("score")) if _to_float(item.get("score")) is not None else 99)):
+            band, interpretation = _score_band(row.get("score"))
+            story.append(Paragraph(_paragraph_text(f"{row['name']} - {band}"), styles["h2"]))
+            value_text = _format_kpi_value(row.get("value"), row.get("unit"))
+            story.append(_p(
+                f"Pillar: {row['pillar'].title()}. Recorded value: {value_text}. "
+                f"Score: {_fmt_num(row.get('score'), 1)}/5.0. {interpretation} "
+                f"Scoring direction in the configured KPI definition: {row.get('direction', 'not specified').replace('_', ' ')}.",
+                styles["body"],
+            ))
+    else:
+        story.append(_p("No scored KPI results were found for this review. Complete Data Input and Scoring before generating a diagnostic report.", styles["body"]))
+    story.append(PageBreak())
 
-    recs.extend([
+    # 5. Financial analysis
+    _add_section(story, "4. Financial Health and Intelligence", styles)
+    if financial.get("available") and financial.get("data"):
+        data = financial.get("data") or {}
+        metrics = financial.get("metrics") or {}
+        rev = data.get("rev") if isinstance(data.get("rev"), list) else []
+        ebitda = data.get("ebitda") if isinstance(data.get("ebitda"), list) else []
+        profit = data.get("profit") if isinstance(data.get("profit"), list) else []
+        if len(rev) >= 3 and len(ebitda) >= 3 and len(profit) >= 3:
+            financial_rows = []
+            for index, year_label in enumerate(("Year -2", "Year -1", "Current year")):
+                financial_rows.append([
+                    year_label,
+                    _fmt_money(rev[index]),
+                    _fmt_money(ebitda[index]),
+                    _fmt_money(profit[index]),
+                ])
+            story.append(_table(
+                ["Period", "Revenue", "EBITDA", "Net profit"],
+                financial_rows,
+                [3.0 * cm, 5.0 * cm, 5.0 * cm, 5.0 * cm],
+                styles,
+                font_size=7.4,
+            ))
+            story.append(Spacer(1, 0.25 * cm))
+            chart = _financial_chart(financial)
+            if chart:
+                story.append(Image(chart, width=16.5 * cm, height=7.2 * cm, kind="proportional"))
 
-        "Set monthly KPI governance: owners, targets, "
-        "variance review, and corrective actions.",
+        ratio_rows = []
+        metric_labels = [
+            ("rev_growth_y1", "Revenue growth - Year -1", "percent"),
+            ("rev_growth_y2", "Revenue growth - current year", "percent"),
+            ("rev_cagr", "Revenue CAGR (two-year period)", "percent"),
+            ("ebitda_margin", "EBITDA margin", "percent"),
+            ("net_margin", "Net profit margin", "percent"),
+            ("roa", "Return on assets", "percent"),
+            ("roe", "Return on equity", "percent"),
+            ("current_ratio", "Current ratio", "multiple"),
+            ("debt_ratio", "Debt-to-assets ratio", "percent"),
+            ("free_cash_flow", "Free cash flow", "money"),
+        ]
+        for key, label, kind in metric_labels:
+            value = metrics.get(key)
+            if value is None:
+                continue
+            if kind == "percent":
+                display = _fmt_percent(value * 100.0)
+            elif kind == "money":
+                display = _fmt_money(value)
+            else:
+                display = f"{_fmt_num(value, 2)}x"
+            ratio_rows.append([label, display])
+        if ratio_rows:
+            story.append(Paragraph("Financial ratio and trend indicators", styles["h2"]))
+            story.append(_table(["Indicator", "Calculated result"], ratio_rows, [10.5 * cm, 7.5 * cm], styles))
+        else:
+            story.append(_p("Financial statement data was present, but the supplied fields were insufficient to calculate the full three-year ratio set.", styles["body"]))
+        observations = financial.get("observations") or []
+        if observations:
+            story.append(Paragraph("Financial interpretation and management implications", styles["h2"]))
+            for observation in observations:
+                story.append(_bullet(observation, styles))
+    else:
+        story.append(_p(
+            "No saved financial statement payload was found for this review. The financial pillar's KPI scores remain part of the business health assessment, "
+            "but detailed three-year income statement, balance sheet, liquidity, leverage and cash-flow analysis cannot be reported from the available records.",
+            styles["body"],
+        ))
 
-        "Link KPI performance to operational initiatives "
-        "and track progress weekly.",
+    insights = financial_ai.get("insights") or []
+    alerts = financial_ai.get("alerts") or []
+    story.append(Paragraph("Financial Analyzer commentary and alerts", styles["h2"]))
+    if insights:
+        for item in insights[:20]:
+            story.append(_bullet(item, styles))
+    else:
+        story.append(_bullet("No saved Financial Analyzer insights were found for this review.", styles))
+    if alerts:
+        alert_rows = []
+        for item in alerts[:20]:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                level, message = item[0], item[1]
+            elif isinstance(item, dict):
+                level, message = item.get("level", "INFO"), item.get("message", item.get("description", ""))
+            else:
+                level, message = "INFO", item
+            alert_rows.append([str(level), str(message)])
+        story.append(_table(["Alert level", "Saved financial alert"], alert_rows, [3.0 * cm, 15.0 * cm], styles))
+    else:
+        story.append(_bullet("No saved Financial Analyzer risk alerts were found for this review.", styles))
+    # Continue with the reference comparison on the next available space.
 
-        "Re-run scoring after updates to measure impact "
-        "and update the board narrative."
+    # 6. Benchmark reference comparison
+    _add_section(story, "5. Configured Reference Comparison", styles)
+    if context.get("benchmarks"):
+        benchmark_rows = []
+        for item in context["benchmarks"]:
+            benchmark_rows.append([
+                item.get("metric", ""),
+                _fmt_num(item.get("your_score"), 2),
+                _fmt_num(item.get("industry_median"), 2),
+                _fmt_num(item.get("gap"), 2),
+                item.get("status", ""),
+            ])
+        story.append(_table(
+            ["Measure", "Review score", "Configured reference", "Gap", "Position"],
+            benchmark_rows,
+            [4.0 * cm, 2.7 * cm, 3.7 * cm, 2.0 * cm, 5.6 * cm],
+            styles,
+        ))
+        story.append(Spacer(1, 0.25 * cm))
+        story.append(_p(
+            "Important benchmark limitation: the current application contains configured reference medians for selected industries. "
+            "The source, sample size, observation period and geographic coverage of these reference values have not been independently documented in this report. "
+            "They are therefore presented as indicative internal reference points, not verified peer-group or market benchmarks. "
+            "Management should validate benchmark provenance before using them for external comparisons or board commitments.",
+            styles["small"],
+        ))
+    else:
+        story.append(_p(
+            f"No configured reference comparison is available for the selected industry ({industry}). "
+            "No external peer data was supplied, so this report does not manufacture a sector benchmark.",
+            styles["body"],
+        ))
+    story.append(PageBreak())
 
-    ])
+    # 7. SWOT
+    _add_section(story, "6. Evidence-Based SWOT Assessment", styles)
+    swot = context.get("swot") or {}
+    swot_blocks = [
+        ("Strengths", swot.get("strengths", [])),
+        ("Weaknesses", swot.get("weaknesses", [])),
+        ("Opportunities", swot.get("opportunities", [])),
+        ("Internal exposures", swot.get("internal_exposures", [])),
+    ]
+    for label, items in swot_blocks:
+        story.append(Paragraph(_paragraph_text(label), styles["h2"]))
+        for item in items:
+            story.append(_bullet(item, styles))
+    story.append(Paragraph("External threats and market context", styles["h2"]))
+    story.append(_bullet(swot.get("external_threat_note"), styles))
+    story.append(_p(
+        "This SWOT is derived from the KPI scores and available assessment records. It is not a substitute for a separately evidenced market, "
+        "competitor, regulatory, customer research or operating-environment assessment.",
+        styles["small"],
+    ))
+    story.append(PageBreak())
 
-    story.extend(
-        _bullet(recs)
-    )
+    # 8. Risk register
+    _add_section(story, "7. Business Risk Register", styles)
+    if risks:
+        risk_rows = []
+        for risk in risks:
+            risk_rows.append([
+                risk["severity"],
+                risk["risk"],
+                risk["evidence"],
+                risk["potential_impact"],
+                risk["owner"],
+            ])
+        story.append(_table(
+            ["Priority", "Risk signal", "Evidence", "Potential impact", "Suggested owner"],
+            risk_rows,
+            [1.8 * cm, 4.1 * cm, 3.1 * cm, 5.0 * cm, 4.0 * cm],
+            styles,
+            font_size=6.8,
+        ))
+    else:
+        story.append(_p("No KPI score below 3.5/5.0 was found in the saved assessment. Continue routine monitoring and validate the completeness of the KPI inputs.", styles["body"]))
+    story.append(Spacer(1, 0.3 * cm))
+    story.append(_p(
+        "Risk ratings in this register are prioritisation signals derived from the KPI score bands. They are not a formal enterprise risk assessment, "
+        "and no probability, monetary loss estimate or confirmed root cause is inferred where the underlying evidence is unavailable.",
+        styles["small"],
+    ))
+    # Continue with the root-cause agenda on the same page where space permits.
 
-    story.append(
-        Spacer(1, 0.4 * cm)
-    )
+    # 9. Root-cause investigation agenda
+    _add_section(story, "8. Root-Cause Investigation Agenda", styles)
+    story.append(_p(
+        "The assessment identifies where performance is weak; it does not establish why. The questions and evidence below are a structured investigation agenda. "
+        "They are not findings about the company's actual operating conditions.",
+        styles["body"],
+    ))
+    investigation_rows = []
+    for item in context.get("investigations") or []:
+        investigation_rows.append([
+            item["area"],
+            item["score"],
+            item["questions"],
+            item["evidence"],
+            item["owner"],
+        ])
+    if investigation_rows:
+        story.append(_table(
+            ["KPI / area", "Score", "Questions to validate", "Evidence to collect", "Proposed owner"],
+            investigation_rows,
+            [2.4 * cm, 1.4 * cm, 5.1 * cm, 5.4 * cm, 3.7 * cm],
+            styles,
+            font_size=6.6,
+        ))
+    else:
+        story.append(_p("No KPI at or below 3.0/5.0 requires a dedicated root-cause investigation based on the saved scores.", styles["body"]))
+    story.append(PageBreak())
 
-    story.append(
-        Paragraph(
-            "End of Report",
-            styles["Small"]
-        )
-    )
+    # 10. Strategic recommendations
+    _add_section(story, "9. Strategic Recommendations and Management Priorities", styles)
+    if recommendations:
+        recommendation_rows = []
+        for item in recommendations:
+            recommendation_rows.append([
+                item.get("priority", ""),
+                item.get("area", ""),
+                item.get("action", ""),
+                item.get("owner", ""),
+                item.get("timeline", ""),
+            ])
+        story.append(_table(
+            ["Priority", "Performance area", "Recommended intervention", "Proposed owner", "Timing"],
+            recommendation_rows,
+            [1.8 * cm, 3.0 * cm, 7.8 * cm, 3.5 * cm, 1.9 * cm],
+            styles,
+            font_size=6.8,
+        ))
+        story.append(Spacer(1, 0.25 * cm))
+        story.append(Paragraph("Proposed measures of success", styles["h2"]))
+        for item in recommendations:
+            story.append(_bullet(f"{item.get('area')}: {item.get('proposed_measure')}", styles))
+    else:
+        story.append(_p("No specific recommendation could be generated because no scored KPI results were available.", styles["body"]))
+    story.append(PageBreak())
 
-    # ======================================================
-    # GENERATE PDF
-    # ======================================================
+    # 11. 30-60-90 roadmap
+    _add_section(story, "10. 30-60-90 Day Management Implementation Roadmap", styles)
+    roadmap_rows = []
+    for item in _build_roadmap(recommendations):
+        roadmap_rows.append([
+            item["period"],
+            item["activities"],
+            item["owner"],
+            item["evidence_of_completion"],
+        ])
+    story.append(_table(
+        ["Phase", "Priority activities", "Accountable owner", "Evidence of completion"],
+        roadmap_rows,
+        [3.0 * cm, 7.3 * cm, 3.3 * cm, 4.4 * cm],
+        styles,
+        font_size=6.9,
+    ))
+    story.append(Spacer(1, 0.3 * cm))
+    story.append(_p(
+        "The roadmap is a proposed management sequence, not a statement that the actions have already been approved or completed. "
+        "Management should confirm owners, resources, dependencies and targets before implementation.",
+        styles["small"],
+    ))
+    story.append(PageBreak())
 
-    doc.build(
+    # 12. Methodology and data limitations
+    _add_section(story, "11. Methodology, Data Coverage and Limitations", styles)
+    methodology = [
+        "KPI scores are read from the selected review's saved score records. Where no score record exists, the report may calculate a display-only score from saved KPI inputs and the configured KPI scoring rules; it does not write that result back to the database.",
+        "Pillar averages are the arithmetic mean of the scored KPIs assigned to each pillar.",
+        "The Business Health Index uses the BHI saved by the Scoring Dashboard. If no saved BHI is available, the report derives it as the arithmetic mean of the available pillar averages, consistent with the current dashboard calculation.",
+        "KPI classifications and recommendations are based on the configured KPI definitions and score bands. A low score identifies a performance gap but does not prove why the gap occurred.",
+        "Financial statement ratios are calculated only when the relevant three-year income statement, balance sheet and cash-flow values are present in the saved Financial Analyzer payload.",
+        "Benchmark comparisons are shown only where the application has a configured industry reference. Current configured references are not represented as externally verified market data.",
+    ]
+    for item in methodology:
+        story.append(_bullet(item, styles))
 
-        story,
+    story.append(Paragraph("Data coverage snapshot", styles["h2"]))
+    coverage_rows = [
+        ["KPI definitions configured", str(context.get("expected_kpi_count", 0))],
+        ["KPI results available", str(context.get("scored_kpi_count", 0))],
+        ["Pillars assessed", str(len(pillar_averages))],
+        ["Financial statement payload", "Available" if financial.get("available") else "Not available"],
+        ["Financial Analyzer insights", str(len(financial_ai.get("insights") or []))],
+        ["Financial risk alerts", str(len(financial_ai.get("alerts") or []))],
+        ["External market / competitor evidence", "Not supplied"],
+    ]
+    story.append(_table(["Data element", "Status / count"], coverage_rows, [9.0 * cm, 9.0 * cm], styles))
+    story.append(Spacer(1, 0.3 * cm))
+    story.append(_p(
+        "Where data is absent, this report states the limitation rather than inventing a result. "
+        "Management should validate source data, reporting period, metric definitions and ownership before relying on the report for material decisions.",
+        styles["body"],
+    ))
 
-        onFirstPage=on_first_page,
+    story.append(Spacer(1, 0.5 * cm))
+    story.append(Paragraph("Management conclusion", styles["h2"]))
+    story.append(_p(
+        f"For {company}, the immediate management task is to protect the areas that are performing well, "
+        "validate the causes of weaker KPI results, and execute the proposed 90-day improvement roadmap. "
+        "The next assessment should use the same KPI definitions and source-data standards so that movement in the BHI and pillar scores is comparable.",
+        styles["body"],
+    ))
+    story.append(Paragraph("Management decisions requested", styles["h2"]))
+    decisions = [
+        "Confirm an executive sponsor and accountable functional owner for every critical or high-priority KPI.",
+        "Authorise the first 30-day root-cause review and access to the source data identified in the investigation agenda.",
+        "Require monthly reporting against the agreed interventions and a formal re-assessment at day 90.",
+        "Commission a separately sourced industry benchmark or market review before using external peer comparisons for board commitments.",
+    ]
+    for decision in decisions:
+        story.append(_bullet(decision, styles))
 
-        onLaterPages=on_later_pages
+    def page_callback(canvas, doc_):
+        _draw_header_footer(canvas, doc_, brand_mode, "EXECUTIVE BUSINESS DIAGNOSTIC REPORT")
 
-    )
+    doc.build(story, onFirstPage=page_callback, onLaterPages=page_callback)
+    result = buffer.getvalue()
+    buffer.close()
+    return result
 
-    pdf_bytes = buf.getvalue()
 
-    buf.close()
+# ---------------------------------------------------------------------------
+# Public API (preserves the existing dashboard function signature)
+# ---------------------------------------------------------------------------
 
-    return pdf_bytes
+def export_report_to_pdf(review_id: int, brand_mode: str = "Chumcred") -> bytes:
+    """Return the expanded board-ready PDF for one saved review."""
+    context = build_report_context(int(review_id))
+    return _render_pdf(context, brand_mode=brand_mode)
+
+
+def save_financial_ai_report(review_id: int, content: str) -> None:
+    """Backward-compatible wrapper; stores content in the canonical ai_reports table."""
+    try:
+        from db.repository import save_ai_report
+        save_ai_report(int(review_id), "financial_analyzer", {"insights": [content or ""], "alerts": []})
+    except Exception:
+        return
+
+
+def load_financial_ai_report(review_id: int) -> str:
+    """Backward-compatible wrapper around the canonical Financial Analyzer report."""
+    try:
+        payload = _normalise_ai_payload(load_ai_report(int(review_id), "financial_analyzer") or {})
+        parts = [str(item) for item in payload.get("insights", []) if str(item).strip()]
+        for item in payload.get("alerts", []):
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                parts.append(f"[{item[0]}] {item[1]}")
+            elif isinstance(item, dict):
+                parts.append(f"[{item.get('level', 'INFO')}] {item.get('message', '')}")
+            else:
+                parts.append(str(item))
+        return "\n".join(parts)
+    except Exception:
+        return ""

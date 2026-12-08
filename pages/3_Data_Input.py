@@ -1,5 +1,8 @@
 import math
-from core.commercial_controls import assert_review
+from core.commercial_controls import assert_review, AccessDenied
+from core.kpi_import import preview_import, save_import, KPIImportError, KPI_LABELS
+from pathlib import Path
+from hashlib import sha256
 import streamlit as st
 
 from components.navigation import ROLE_PAGES as NAVIGATION_ROLE_PAGES
@@ -31,6 +34,9 @@ st.caption("Blank values are treated as missing, not as zero. Existing values ar
 
 if st.session_state.pop("_kpi_flash_saved", False):
     st.success("KPI data saved.")
+
+if st.session_state.pop("_kpi_import_flash", False):
+    st.success("All five calculated KPI values were saved and populated below.")
 
 reviews = permitted_reviews(get_reviews() or [], user)
 if not reviews:
@@ -64,7 +70,63 @@ existing = get_kpi_inputs(review_id) or {}
 a, b = st.columns(2)
 a.metric("Configured KPIs", len(kpis))
 b.metric("Recorded inputs", sum(existing.get(k) is not None for k in kpis))
-st.subheader("Enter KPI Values")
+st.subheader("Automatic KPI Calculation from Excel")
+st.caption("No ratio calculations required. Enter ordinary business figures for one completed 12-month period; StratIQ calculates all five percentages. Existing values change only after confirmation.")
+with st.expander("Download and upload KPI source data", expanded=True):
+    template = Path(__file__).resolve().parents[1] / "assets" / "kpi_input_template.xlsx"
+    st.download_button("Download KPI Excel Template", data=template.read_bytes(),
+        file_name="StratIQ_KPI_Input_Template.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key=f"kpi_template_{review_id}")
+    st.caption("Complete the blue cells only. All nine source figures are required for automatic import; use manual entry for individual KPIs when data is unavailable. Enter genuine zero counts explicitly.")
+    upload_epoch_key = f"kpi_upload_epoch_{user['id']}_{review_id}"
+    upload_epoch = st.session_state.get(upload_epoch_key, 0)
+    uploaded = st.file_uploader("Upload completed KPI Excel template (.xlsx)", type=["xlsx"],
+        key=f"kpi_upload_{user['id']}_{review_id}_{upload_epoch}")
+    preview_key = f"_kpi_import_preview_{user['id']}_{review_id}"
+    if uploaded is None:
+        st.session_state.pop(preview_key, None)
+    if uploaded is not None:
+        try:
+            if uploaded.size > 2 * 1024 * 1024:
+                raise KPIImportError("Maximum workbook size is 2 MB.")
+            blob = uploaded.getvalue()
+            preview = st.session_state.get(preview_key)
+            if not preview or preview.get("source_sha256") != sha256(blob).hexdigest():
+                preview = preview_import(user["id"], review_id, blob)
+                st.session_state[preview_key] = preview
+        except (KPIImportError, AccessDenied) as exc:
+            st.error(str(exc))
+        else:
+            st.caption(f"Reporting year end: {preview['period_end']} | {preview['currency']} / {preview['scale']}")
+            if preview["financial_match"]:
+                st.info("Comparable saved Financial Analyzer ratios agree. Confirm that both sources describe the same reporting period and business scope.")
+            else:
+                st.caption("A later Financial Analyzer save may update Revenue Growth and Profit Margin from the financial statements.")
+            st.dataframe([{"KPI": KPI_LABELS[k], "Saved value (%)": preview["existing"].get(k),
+                "Calculated value (%)": v} for k,v in preview["values"].items()],
+                hide_index=True, use_container_width=True)
+            confirmation = st.checkbox("I confirm the reporting period, source figures and replacement of these five KPI values for the selected review.",
+                key=f"kpi_confirm_{user['id']}_{review_id}_{preview['source_sha256']}_{upload_epoch}")
+            if st.button("Apply and save calculated KPIs", type="primary", disabled=not confirmation,
+                         key=f"kpi_apply_{user['id']}_{review_id}_{upload_epoch}"):
+                try:
+                    applied = save_import(user["id"], review_id, blob, preview)
+                except (KPIImportError, AccessDenied) as exc:
+                    st.session_state.pop(preview_key, None)
+                    st.session_state[upload_epoch_key] = upload_epoch + 1
+                    st.error(str(exc) + " Re-upload the file to refresh the preview.")
+                else:
+                    st.session_state.pop(preview_key, None)
+                    for k in applied:
+                        st.session_state.pop(f"kpi_{review_id}_{k}", None)
+                    st.session_state[upload_epoch_key] = upload_epoch + 1
+                    st.session_state["_kpi_import_flash"] = True
+                    st.rerun()
+
+st.divider()
+st.subheader("Enter KPI Values Manually")
+st.caption("The existing fields remain editable. Saved Excel-derived percentages appear here after import.")
 
 with st.form(f"kpi_form_{review_id}", clear_on_submit=False):
     inputs = {}

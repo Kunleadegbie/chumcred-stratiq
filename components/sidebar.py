@@ -49,7 +49,7 @@ def safe_page_link(label, path):
 
 def handle_logout():
     st.session_state.clear()
-    st.switch_page("pages/Login.py")
+    st.switch_page("app.py")
 
 
 def render_sidebar():

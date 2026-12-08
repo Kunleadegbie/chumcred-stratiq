@@ -3,12 +3,15 @@ import streamlit as st
 from services.auth import authenticate
 
 from components.styling import apply_talentiq_sidebar_style
+from components.landing import public_chrome
 from components.footer import render_footer
 
 
-st.set_page_config(page_title="Login", layout="centered")
+st.set_page_config(page_title="Login", layout="centered", initial_sidebar_state="collapsed")
 
 apply_talentiq_sidebar_style()
+public_chrome()
+st.page_link("app.py", label="← Back to StratIQ overview")
 
 st.image("assets/logo.png", width=150)
 st.title("Welcome to StratIQ")

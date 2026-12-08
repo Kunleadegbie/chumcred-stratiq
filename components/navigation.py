@@ -39,3 +39,7 @@ ROLE_PAGES = {
         ("💳 Subscription", "pages/10_Subscription.py"),
     ],
 }
+
+# Both customer roles have the same product navigation; admin functions stay private.
+for _role in ("CEO", "Analyst"):
+    ROLE_PAGES[_role] = [(label, path) for label, path in ROLE_PAGES["Admin"] if path != "pages/8_Admin_Config.py"]

@@ -11,7 +11,7 @@ def can_create_review(user_id, role=None):
     try:
         account=active_account(user_id)
         if account['role']=='Admin': return True
-        if account['role']!='Analyst': return False
+        if account['role'] not in ('CEO','Analyst'): return False
         plan=plan_view(user_id)
         return bool(plan and plan['used_reviews']<plan['max_reviews'])
     except AccessDenied: return False
@@ -20,7 +20,7 @@ def can_export(user_id):
     try:
         account=active_account(user_id)
         if account['role']=='Admin': return True
-        if account['role']!='CEO': return False
+        if account['role'] not in ('CEO','Analyst'): return False
         plan=plan_view(user_id)
         return bool(plan and plan['used_exports']<plan['max_exports'])
     except AccessDenied: return False

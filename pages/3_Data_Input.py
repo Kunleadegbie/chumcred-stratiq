@@ -55,7 +55,7 @@ selected = st.selectbox(
     key="selected_review_label",
 )
 review_id = int(review_map[selected])
-assert_review(user["id"], review_id, {"Admin", "Analyst"})
+assert_review(user["id"], review_id)
 st.session_state["active_review"] = review_id
 
 kpis = load_kpis()

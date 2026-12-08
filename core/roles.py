@@ -38,3 +38,7 @@ ROLE_PAGES = {
         "9_Advisor.py"
     ]
 }
+
+# Keep legacy page guards aligned with the customer navigation.
+for _role in (UserRole.CEO, UserRole.ANALYST):
+    ROLE_PAGES[_role] = [page for page in ROLE_PAGES[UserRole.ADMIN] if page != "8_Admin_Config"]

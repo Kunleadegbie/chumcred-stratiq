@@ -1,4 +1,4 @@
-"""V2.2.9.1: server-side account, entitlement and usage controls.
+"""V2.2.9.2: server-side account, entitlement and usage controls.
 All writes use the existing database path and short SQLite write transactions.
 """
 from contextlib import contextmanager
@@ -67,13 +67,13 @@ def _limit(sub,new,legacy):
     return min([int(PLANS[sub['plan']][new]),*limits]) if limits else 0
 
 def _export_entitlement(c, uid,rid):
-    account=_review(c,uid,rid,{'Admin','CEO'})
+    account=_review(c,uid,rid,ROLES)
     if account['role']=='Admin':
         return ('Admin',)
     sub=_subscription(c,uid)
     if not sub or not sub['export_enabled'] or int(sub['exports_used'] or 0)>=_limit(sub,'max_exports','export_limit'):
         raise AccessDenied('No active export entitlement or export quota exhausted.')
-    return ('CEO',sub['id'],sub['plan'],sub['start_date'],sub['end_date'])
+    return (account['role'],sub['id'],sub['plan'],sub['start_date'],sub['end_date'])
 
 def check_export(uid,rid):
     with transaction() as c:
@@ -90,7 +90,7 @@ def record_export(uid,rid,request_id,expected):
     uid,rid=int(uid),int(rid)
     request_id=str(UUID(str(request_id)))
     with transaction(True) as c:
-        _review(c,uid,rid,{'Admin','CEO'})
+        _review(c,uid,rid,ROLES)
         _audit(c)
         if c.execute('SELECT 1 FROM stratiq_control_events WHERE event_id=?',(request_id,)).fetchone():
             raise AccessDenied('This export request has already been recorded.')
@@ -112,7 +112,7 @@ def check_advisor(uid):
 def create_review_authorized(uid,company,industry):
     uid=int(uid)
     with transaction(True) as c:
-        account=_account(c,uid,{'Admin','Analyst'})
+        account=_account(c,uid,ROLES)
         if account['role']!='Admin':
             sub=_subscription(c,uid)
             used=c.execute('SELECT COUNT(*) FROM reviews WHERE created_by=?',(uid,)).fetchone()[0]
@@ -159,12 +159,12 @@ def plan_view(uid):
 def validate_prepared(uid,rid,expected):
     """Re-download is permitted without remaining quota but not after role/plan changes."""
     with transaction() as c:
-        account=_review(c,int(uid),int(rid),{'Admin','CEO'})
+        account=_review(c,int(uid),int(rid),ROLES)
         if account['role']=='Admin': current=('Admin',)
         else:
             sub=_subscription(c,int(uid))
             if not sub or not sub['export_enabled']:
                 raise AccessDenied('Export entitlement is no longer active.')
-            current=('CEO',sub['id'],sub['plan'],sub['start_date'],sub['end_date'])
+            current=(account['role'],sub['id'],sub['plan'],sub['start_date'],sub['end_date'])
         if current!=expected:
             raise AccessDenied('Export entitlement changed. Prepare a new report.')

@@ -1221,6 +1221,8 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
 
     # 2. Executive intelligence summary
     _add_section(story, "1. Executive Intelligence Summary", styles)
+    if financial.get("warnings"):
+        story.append(_notice("Financial reconciliation required", "Unresolved financial data-quality warnings affect profitability, returns and the financial contribution to the BHI. Treat these scores and apparent financial strengths as provisional; reconcile source statements before relying on them or setting targets.", styles))
     story.append(_p(context.get("executive_summary"), styles["body"]))
     story.append(Spacer(1, 0.2 * cm))
 
@@ -1244,11 +1246,11 @@ def _render_pdf(context: Dict[str, Any], brand_mode: str = "Chumcred") -> bytes:
     story.append(_p(context.get("bhi_interpretation"), styles["body"]))
 
     if context.get("strong_kpis"):
-        story.append(Paragraph("Relative strengths", styles["h2"]))
+        story.append(Paragraph("Relative strengths (financial results subject to reconciliation)" if financial.get("warnings") else "Relative strengths", styles["h2"]))
         for row in context["strong_kpis"][:3]:
             story.append(_bullet(
                 f"{row['name']} ({row['pillar']}) scored {_fmt_num(row['score'], 1)}/5.0. "
-                "Management should understand and preserve the practices supporting this result.", styles
+                + ("Validate the source financial figures before treating this as a strength." if financial.get("warnings") and str(row.get("pillar", "")).upper() == "FINANCIAL" else "Management should understand and preserve the practices supporting this result."), styles
             ))
     if context.get("weak_kpis"):
         story.append(Paragraph("Immediate management attention", styles["h2"]))

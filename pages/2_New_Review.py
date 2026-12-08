@@ -7,7 +7,7 @@ import streamlit as st
 from core.commercial_controls import create_review_authorized, AccessDenied
 
 from db.repository import create_review
-from core.billing_engine import can_create_review
+from core.billing_engine import can_create_review, get_active_plan
 
 from components.sidebar import render_sidebar
 from components.styling import apply_talentiq_sidebar_style
@@ -35,7 +35,7 @@ if "user" not in st.session_state:
 user = st.session_state["user"]
 user_id = user["id"]
 role = user["role"]
-if role not in ("Admin", "Analyst"):
+if role not in ("Admin", "CEO", "Analyst"):
     st.error("Access denied.")
     st.stop()
 
@@ -49,7 +49,7 @@ if role != "Admin" and not can_create_review(user_id, role):
     apply_talentiq_sidebar_style()
     render_sidebar()
 
-    st.warning("🔒 Review limit reached.")
+    st.warning("Review limit reached." if get_active_plan(user_id) else "No active subscription.")
 
     st.info("Upgrade your plan to create more company reviews.")
 

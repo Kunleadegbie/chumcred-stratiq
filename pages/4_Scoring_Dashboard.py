@@ -252,8 +252,8 @@ if scorecard["unmapped_inputs"]:
 # ---------------- Executive PDF Export ----------------
 st.divider()
 st.subheader("Executive Business Diagnostic & Advisory Report")
-if role not in ("admin", "ceo"):
-    st.warning("Only Admins and CEOs can export official executive reports.")
+if role not in ("admin", "ceo", "analyst"):
+    st.warning("Your account is not authorised to export executive reports.")
 else:
     # Scope prepared report bytes to the authenticated account and selected review.
     user_id = user.get("id")
@@ -266,7 +266,7 @@ else:
         if not isinstance(snapshot, dict) or snapshot.get("identity") != identity:
             st.session_state.pop(snapshot_key, None)
             snapshot = None
-        st.caption("Prepare a fresh report from current saved inputs. One successful preparation records one export usage for CEO accounts; administrator preparations are logged without a quota; downloading the prepared copy again does not count another export.")
+        st.caption("Prepare a fresh report from current saved inputs. One successful preparation records one export usage for subscribed customer accounts; administrator preparations are logged without a quota; downloading the prepared copy again does not count another export.")
         try:
             entitlement = check_export(user_id, review_id)
         except AccessDenied as exc:
@@ -297,7 +297,7 @@ else:
                 st.stop()
             st.caption("Prepared snapshot. If saved inputs or commentary change, prepare a new report before using this copy.")
             st.download_button("Download prepared executive PDF", data=snapshot["pdf"],
-                file_name=f"{company}_Executive_Diagnostic_Report.pdf".replace(" ", "_"), mime="application/pdf",
+                file_name=f"{company}_Review_{review_id}_Executive_Diagnostic_Report.pdf".replace(" ", "_"), mime="application/pdf",
                 key="download_executive_pdf_v228")
 
 render_footer()

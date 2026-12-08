@@ -565,9 +565,12 @@ if results:
 
     st.subheader("Financial advisory insights")
     ai_status = st.session_state.get("finance_ai_status", "not_run")
-    narrative = session_narrative(st.session_state.get("finance_insights"), ai_status)
+    ai_allowed = check_advisor(user["id"])
+    narrative = session_narrative(st.session_state.get("finance_insights"), ai_status) if ai_allowed else None
+    if not ai_allowed:
+        ai_status = "unavailable"
     render_findings(results, narrative, "session" if narrative else ai_status, unit=_reporting_unit(analysis_data), inline=True)
-    if role in ("Admin", "CEO"):
+    if role in ("Admin", "CEO", "Analyst"):
         st.page_link("pages/9_Advisor.py", label="Open dedicated AI Advisory Workspace")
 
 st.divider()

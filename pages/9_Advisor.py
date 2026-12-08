@@ -2,6 +2,7 @@
 import streamlit as st
 
 from core.billing_engine import can_use_advisor
+from core.commercial_controls import assert_review, AccessDenied
 from core.scoring_engine import compute_scorecard
 from core.financial_engine import analyze_financials
 from db.repository import get_reviews, get_kpi_inputs, load_financial_raw, load_ai_report
@@ -18,8 +19,8 @@ def render():
         st.stop()
     user = st.session_state['user']
     role, uid = user.get('role'), user.get('id')
-    if role not in ('Admin','CEO') or uid is None:
-        st.error('Advisor access restricted to Admin and CEO.')
+    if role not in ('Admin','CEO','Analyst') or uid is None:
+        st.error('Advisor access requires an authorised account.')
         st.stop()
     apply_talentiq_sidebar_style()
     render_sidebar()
@@ -48,6 +49,7 @@ def render():
     st.session_state['active_review'] = review_id
     st.text(f'{review[1]} | {review[2]} | Review #{review_id}')
     try:
+        assert_review(uid, review_id)
         raw = load_financial_raw(review_id) or {}
         if not isinstance(raw,dict):
             raw = {}
